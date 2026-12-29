@@ -1,0 +1,13 @@
+{
+    "passed.classes": [],
+    "failed.classes": [
+        "sample.Sample8Test"
+    ],
+    "failed.tests": [
+        {
+            "class": "sample.Sample8Test",
+            "name": "testJoin",
+            "message": ""
+        }
+    ]
+}

@@ -54,7 +54,7 @@ public class FactManagerTest {
         assertEquals("0.123", FactManager.getNumberString(".123d"));
         assertEquals("0.412", FactManager.getNumberString("0.412f"));
         assertEquals("5.412", FactManager.getNumberString("5.412"));
-        assertEquals("1.2e3", FactManager.getNumberString("1.2e3"));
+        assertEquals("1200.0", FactManager.getNumberString("1.2e3"));
         assertEquals("'0x1.0p-53'", FactManager.getNumberString("0x1.0p-53"));
         assertEquals("0x80000", FactManager.getNumberString("0x80000"));
         assertEquals("0xF", FactManager.getNumberString("0xF"));

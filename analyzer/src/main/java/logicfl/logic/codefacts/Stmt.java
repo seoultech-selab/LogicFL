@@ -1,5 +1,7 @@
 package logicfl.logic.codefacts;
 
+import logicfl.utils.CodeUtils;
+
 import java.util.List;
 
 import org.eclipse.jdt.core.dom.ASTNode;
@@ -37,7 +39,7 @@ public class Stmt extends CodeEntity {
             List<ASTNode> list = (List<ASTNode>)stmt.getParent().getStructuralProperty(desc);
             index = list.indexOf(stmt);
         }
-        this.locInParent = new Loc(desc.getId(), index);
+        this.locInParent = new Loc(CodeUtils.camelToLower(desc.getId()), index);
     }
 
     public static String createId(String classId, int index) {

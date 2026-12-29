@@ -47,6 +47,8 @@ public class CoverageAnalyzer {
 		config.loadTestsInfo(); //Load test info. for filtering.
 	}
 
+	private static final boolean ONLY_FAILED_TEST_CLASSES = Boolean.getBoolean("logicfl.coverage.onlyFailedTestClasses");
+
 	public static void main(String[] args) {
 		String configFilePath = "config.properties";
         if(args.length > 0) {
@@ -54,6 +56,15 @@ public class CoverageAnalyzer {
         }
 		CoverageAnalyzer analyzer = new CoverageAnalyzer(configFilePath);
 		analyzer.loadConfiguration();
+		if(args.length > 1 && args[1].equals("--analyze-only")) {
+			//Analyze the execution data and the traces of an earlier run again, without running the tests.
+			try {
+				analyzer.analyzeCoverageData(new CoverageInfo());
+			} catch (IOException e) {
+				e.printStackTrace();
+			}
+			return;
+		}
 		analyzer.run();
 	}
 
@@ -112,8 +123,10 @@ public class CoverageAnalyzer {
 		List<String> classNames = dataStore.getContents().stream()
                 .map(ExecutionData::getName)
 				.map(CodeUtils::pathToQualified)
-				.filter(className -> className.startsWith(config.targetPackagePrefix))
-				.filter(className -> !isTestClass(className) || config.testsInfo.isTestClass(className))
+				.filter(className -> config.isTarget(className))
+				//Only the failed tests run here, so every test class they executed (a helper, a base test class) is kept.
+				//-Dlogicfl.coverage.onlyFailedTestClasses=true keeps only the failed test classes, as before.
+				.filter(className -> !ONLY_FAILED_TEST_CLASSES || !isTestClass(className) || config.testsInfo.isTestClass(className))
 				.filter(className -> !config.testsInfo.isFiltered(className))
                 .toList();
 		System.out.println("Covered Classes:"+classNames);
@@ -136,7 +149,7 @@ public class CoverageAnalyzer {
 
 		for (final IClassCoverage cc : coverageBuilder.getClasses()){
 			String className = CodeUtils.pathToQualified(cc.getName(), true);
-			className = separateInnerClass ? className : CodeUtils.getIncludingClass(className);
+			className = separateInnerClass ? className : CodeUtils.getIncludingClass(className, cc.getSourceFileName());
 			coverage.addClass(className);
 			for (int line = cc.getFirstLine(); line <= cc.getLastLine(); line++){
 				int status = cc.getLine(line).getStatus();

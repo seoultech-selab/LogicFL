@@ -1,0 +1,9 @@
+{
+    "passed.classes": [],
+    "failed.classes": ["sample.oob.IndexExamplesTest"],
+    "failed.tests": [{
+        "class": "sample.oob.IndexExamplesTest",
+        "name": "testPrevious",
+        "message": ""
+    }]
+}

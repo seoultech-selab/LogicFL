@@ -24,8 +24,8 @@ public class Sample4 {
 			int PROBE_START_LINE_18 = 18;
 			int v_i_6_line_17 = i;
 			int f_field_2_4_line_17 = field2;
-			boolean sample4_expr6_line_17 = v_i_6_line_17 < f_field_2_4_line_17;
-			if (!(sample4_expr6_line_17)) {
+			boolean sample4_expr9_line_17 = v_i_6_line_17 < f_field_2_4_line_17;
+			if (!(sample4_expr9_line_17)) {
 				break;
 			}
 			StringBuffer v_sb_2_5_line_18 = sb2;
@@ -50,15 +50,15 @@ public class Sample4 {
 
         int PROBE_START_LINE_28 = 31;
 		String f_field_1_3_line_28 = field1;
-		int sample4_expr18_line_28 = f_field_1_3_line_28.length();
-		boolean sample4_expr17_line_28 = sample4_expr18_line_28 > 0;
+		int sample4_expr21_line_28 = f_field_1_3_line_28.length();
+		boolean sample4_expr20_line_28 = sample4_expr21_line_28 > 0;
 		int PROBE_END_LINE_28 = 31;
-		if(sample4_expr17_line_28) {
+		if(sample4_expr20_line_28) {
 			int PROBE_START_LINE_29 = 29;
 			StringBuffer v_sb_2_5_line_29 = sb2;
-			String sample4_expr19_line_29 = v_sb_2_5_line_29.toString();
+			String sample4_expr22_line_29 = v_sb_2_5_line_29.toString();
 			int PROBE_END_LINE_29 = 29;
-			return sample4_expr19_line_29;
+			return sample4_expr22_line_29;
 		} else
             return null;
     }
@@ -71,11 +71,13 @@ public class Sample4 {
 		do {
             int PROBE_START_LINE_36 = 42;
 			if (DO_COND_TOGGLE_LINE_36) {
+				int sample4_expr29_line_42 = count++;
 				int f_field_2_4_line_42 = field2;
-				int sample4_expr27_line_42 = f_field_2_4_line_42 * 2;
-				boolean sample4_expr25_line_42 = count++ < sample4_expr27_line_42;
-				boolean sample4_expr24_line_42 = (sample4_expr25_line_42);
-				if (!((Boolean) sample4_expr24_line_42)) {
+				int sample4_expr30_line_42 = f_field_2_4_line_42 * 2;
+				boolean sample4_expr28_line_42 = sample4_expr29_line_42 < sample4_expr30_line_42;
+				boolean sample4_expr27_line_42 = (sample4_expr28_line_42);
+				Boolean sample4_expr26_line_42 = (Boolean) sample4_expr27_line_42;
+				if (!(sample4_expr26_line_42)) {
 					break;
 				}
 			} else {
@@ -89,9 +91,9 @@ public class Sample4 {
 			p_sb_8_line_37.append(f_field_1_3_line_37);
             int PROBE_START_LINE_38 = 40;
 			String f_field_1_3_line_38 = field1;
-			boolean sample4_expr21_line_38 = f_field_1_3_line_38 == null;
+			boolean sample4_expr24_line_38 = f_field_1_3_line_38 == null;
 			int PROBE_END_LINE_38 = 40;
-			if(sample4_expr21_line_38) {
+			if(sample4_expr24_line_38) {
                 continue;
             }
             count++;
@@ -104,11 +106,11 @@ public class Sample4 {
 		boolean FOR_STMT_TOGGLE_LINE_47 = false;
 		int f_field_2_4_line_47 = field2;
 		int f_field_2_4_line_47_v1 = field2;
-		int sample4_expr29_line_47 = f_field_2_4_line_47 - f_field_2_4_line_47_v1;
-		i = sample4_expr29_line_47;
+		int sample4_expr32_line_47 = f_field_2_4_line_47 - f_field_2_4_line_47_v1;
+		i = sample4_expr32_line_47;
 		int v_i_11_line_47 = i;
-		int sample4_expr31_line_47 = v_i_11_line_47 + 1;
-		b = sample4_expr31_line_47;
+		int sample4_expr34_line_47 = v_i_11_line_47 + 1;
+		b = sample4_expr34_line_47;
 		int PROBE_END_LINE_46 = 46;
 		for(; true ;) {
             int PROBE_START_LINE_48 = 48;
@@ -118,24 +120,24 @@ public class Sample4 {
 				if (FOR_STMT_TOGGLE_LINE_47) {
 					i++;
 					int v_b_12_line_47_v1 = b;
-					int sample4_expr38_line_47 = v_b_12_line_47_v1 + 2;
-					b = sample4_expr38_line_47;
+					int sample4_expr41_line_47 = v_b_12_line_47_v1 + 2;
+					b = sample4_expr41_line_47;
 				} else {
 					FOR_STMT_TOGGLE_LINE_47 = true;
 				}
 			}
 			int v_i_11_line_47_v1 = i;
 			int f_field_2_4_line_47_v2 = field2;
-			boolean sample4_expr33_line_47 = v_i_11_line_47_v1 < f_field_2_4_line_47_v2;
-			boolean sample4_expr34_line_47 = true;
-			if (sample4_expr33_line_47) {
+			boolean sample4_expr36_line_47 = v_i_11_line_47_v1 < f_field_2_4_line_47_v2;
+			boolean sample4_expr37_line_47 = true;
+			if (sample4_expr36_line_47) {
 				int v_b_12_line_47 = b;
 				int f_field_2_4_line_47_v3 = field2;
-				int sample4_expr35_line_47 = f_field_2_4_line_47_v3 * 2;
-				sample4_expr34_line_47 = v_b_12_line_47 <= sample4_expr35_line_47;
+				int sample4_expr38_line_47 = f_field_2_4_line_47_v3 * 2;
+				sample4_expr37_line_47 = v_b_12_line_47 <= sample4_expr38_line_47;
 			}
-			boolean sample4_expr32_line_47 = sample4_expr33_line_47 && sample4_expr34_line_47;
-			if (!(sample4_expr32_line_47)) {
+			boolean sample4_expr35_line_47 = sample4_expr36_line_47 && sample4_expr37_line_47;
+			if (!(sample4_expr35_line_47)) {
 				break;
 			}
 			StringBuffer p_sb_10_line_48 = sb;
@@ -148,14 +150,14 @@ public class Sample4 {
 
     private void method3() {
         int PROBE_START_LINE_54 = 54;
-		List<Integer> sample4_expr41_line_54 = List.of(1, 2, 3, 4, 5);
+		List<Integer> sample4_expr44_line_54 = List.of(1, 2, 3, 4, 5);
 		int PROBE_END_LINE_54 = 54;
-		List<Integer> list = sample4_expr41_line_54;
+		List<Integer> list = sample4_expr44_line_54;
         int PROBE_START_LINE_55 = 57;
 		List<Integer> v_list_13_line_55 = list;
-		List<Integer> sample4_expr42_line_55 = v_list_13_line_55.subList(0, 2);
+		List<Integer> sample4_expr45_line_55 = v_list_13_line_55.subList(0, 2);
 		int PROBE_END_LINE_55 = 57;
-		for(int x : sample4_expr42_line_55) {
+		for(int x : sample4_expr45_line_55) {
             int PROBE_START_LINE_56 = 56;
 			int v_x_14_line_56 = x;
 			int PROBE_END_LINE_56 = 56;
@@ -168,10 +170,11 @@ public class Sample4 {
         int i = 5;
         while(true) {
 			int PROBE_START_LINE_63 = 63;
+			int sample4_expr48_line_63 = count++;
 			int v_i_16_line_63 = i;
-			int sample4_expr46_line_63 = v_i_16_line_63 + 1;
-			boolean sample4_expr44_line_63 = count++ < sample4_expr46_line_63;
-			if (!(sample4_expr44_line_63)) {
+			int sample4_expr49_line_63 = v_i_16_line_63 + 1;
+			boolean sample4_expr47_line_63 = sample4_expr48_line_63 < sample4_expr49_line_63;
+			if (!(sample4_expr47_line_63)) {
 				break;
 			}}
         boolean DO_COND_TOGGLE_LINE_64 = false;
@@ -179,8 +182,9 @@ public class Sample4 {
 		do {
 			int PROBE_START_LINE_64 = 64;
 			if (DO_COND_TOGGLE_LINE_64) {
-				boolean sample4_expr47_line_64 = count-- > 0;
-				if (!(sample4_expr47_line_64)) {
+				int sample4_expr51_line_64 = count--;
+				boolean sample4_expr50_line_64 = sample4_expr51_line_64 > 0;
+				if (!(sample4_expr50_line_64)) {
 					break;
 				}
 			} else {
@@ -195,8 +199,8 @@ public class Sample4 {
 					FOR_STMT_TOGGLE_LINE_65 = true;
 					j = 0;
 					int v_j_17_line_65 = j;
-					int sample4_expr49_line_65 = v_j_17_line_65 + 1;
-					k = sample4_expr49_line_65;
+					int sample4_expr53_line_65 = v_j_17_line_65 + 1;
+					k = sample4_expr53_line_65;
 				} else {
 					if (FOR_STMT_TOGGLE_LINE_65) {
 						j++;
@@ -206,8 +210,8 @@ public class Sample4 {
 				}
 				int v_j_17_line_66 = j;
 				int v_k_18_line_66 = k;
-				boolean sample4_expr50_line_66 = v_j_17_line_66 < v_k_18_line_66;
-				if (!(sample4_expr50_line_66)) {
+				boolean sample4_expr54_line_66 = v_j_17_line_66 < v_k_18_line_66;
+				if (!(sample4_expr54_line_66)) {
 					break;
 				}
 				int PROBE_END_LINE_67 = 67;}

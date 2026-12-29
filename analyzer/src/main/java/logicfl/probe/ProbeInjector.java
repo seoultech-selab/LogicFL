@@ -15,9 +15,13 @@ import org.eclipse.jdt.core.JavaCore;
 import org.eclipse.jdt.core.dom.AST;
 import org.eclipse.jdt.core.dom.ASTNode;
 import org.eclipse.jdt.core.dom.ASTVisitor;
+import org.eclipse.jdt.core.dom.AbstractTypeDeclaration;
+import org.eclipse.jdt.core.dom.AnonymousClassDeclaration;
 import org.eclipse.jdt.core.dom.ArrayType;
 import org.eclipse.jdt.core.dom.Assignment;
 import org.eclipse.jdt.core.dom.Block;
+import org.eclipse.jdt.core.dom.BodyDeclaration;
+import org.eclipse.jdt.core.dom.BooleanLiteral;
 import org.eclipse.jdt.core.dom.CastExpression;
 import org.eclipse.jdt.core.dom.CharacterLiteral;
 import org.eclipse.jdt.core.dom.CompilationUnit;
@@ -29,14 +33,17 @@ import org.eclipse.jdt.core.dom.ExpressionStatement;
 import org.eclipse.jdt.core.dom.FieldDeclaration;
 import org.eclipse.jdt.core.dom.ForStatement;
 import org.eclipse.jdt.core.dom.IBinding;
+import org.eclipse.jdt.core.dom.IExtendedModifier;
 import org.eclipse.jdt.core.dom.IMethodBinding;
 import org.eclipse.jdt.core.dom.ITypeBinding;
 import org.eclipse.jdt.core.dom.IVariableBinding;
 import org.eclipse.jdt.core.dom.IfStatement;
 import org.eclipse.jdt.core.dom.ImportDeclaration;
 import org.eclipse.jdt.core.dom.InfixExpression;
+import org.eclipse.jdt.core.dom.LabeledStatement;
 import org.eclipse.jdt.core.dom.LambdaExpression;
 import org.eclipse.jdt.core.dom.MethodInvocation;
+import org.eclipse.jdt.core.dom.Modifier;
 import org.eclipse.jdt.core.dom.Name;
 import org.eclipse.jdt.core.dom.PackageDeclaration;
 import org.eclipse.jdt.core.dom.ParenthesizedExpression;
@@ -73,9 +80,11 @@ public class ProbeInjector {
 
     private Set<String> importedClasses;
     private Set<String> missingClasses;
+    private Set<String> boundTypes;
     private String packageName;
     private CompilationUnit cu;
     private LineMatcher matcher;
+    private LineMapper mapper;
     private AST ast;
     private Document doc;
     private ASTRewrite rewrite;
@@ -87,13 +96,15 @@ public class ProbeInjector {
 
     public ProbeInjector(CompilationUnit cu, String source) {
         this.cu = cu;
-        this.matcher = new LineMatcher();
         importedClasses = new HashSet<>();
         missingClasses = new HashSet<>();
+        boundTypes = new HashSet<>();
         packageName = getImportedClasses();
         ast = cu.getAST();
         doc = new Document(source);
         rewrite = ASTRewrite.create(ast);
+        matcher = new LineMatcher();
+        mapper = new LineMapper(cu, rewrite);
         listRewrite = null;
         markerStartMap = null;
         markerEndMap = null;
@@ -113,6 +124,8 @@ public class ProbeInjector {
         Map<ForStatement, LocationInfo> forUpdMap = new HashMap<>();
 
         for(Probe probe : probes) {
+            if(!canEvaluateFirst(probe.getTarget(), null))
+                continue;
             ASTNode loc = probe.getLocation().getLocNode();
             listRewrite = null;
 
@@ -122,13 +135,16 @@ public class ProbeInjector {
             loc = checkSingleStmtBody(probe, loc, parentStmt);
             boolean probeNotInBody = !isTargetInLoopBody(probe.getTarget(), parentStmt);
 
+            //A labeled loop (label: while/do/for) has the label as its location: handle the loop itself,
+            //otherwise the probe is put before the label and the loop condition is evaluated only once.
+            ASTNode loopLoc = unwrapLabels(loc);
             //Maybe checking whether probe is in the condition?
-            if(loc instanceof WhileStatement whileStmt && probeNotInBody) {
-                injectProbeInWhileStatement(probe, loc, whileStmt);
-            } else if(loc instanceof DoStatement doStmt && probeNotInBody) {
-                injectProbeInDoStatement(probe, loc, doStmt);
-            } else if(loc instanceof ForStatement forStmt && probeNotInBody) {
-                injectProbeInForStatement(probe, loc, forStmt, forInitMap, forExprMap, forUpdMap, nonInitMap);
+            if(loopLoc instanceof WhileStatement whileStmt && probeNotInBody) {
+                injectProbeInWhileStatement(probe, loopLoc, whileStmt);
+            } else if(loopLoc instanceof DoStatement doStmt && probeNotInBody) {
+                injectProbeInDoStatement(probe, loopLoc, doStmt);
+            } else if(loopLoc instanceof ForStatement forStmt && probeNotInBody) {
+                injectProbeInForStatement(probe, loopLoc, forStmt, forInitMap, forExprMap, forUpdMap, nonInitMap);
             } else {
                 ListRewrite markerRewrite = listRewrite == null ? CodeUtils.getListRewrite(rewrite, loc) : listRewrite;
                 addMarker(markerRewrite, loc, MARKER_START, markerStartMap);
@@ -138,6 +154,19 @@ public class ProbeInjector {
         }
         listRewrite = null;
         return rewriteSourceCode(outFilePath);
+    }
+
+    private static ASTNode unwrapLabels(ASTNode node) {
+        while(node instanceof LabeledStatement labeled)
+            node = labeled.getBody();
+        return node;
+    }
+
+    /** The statement to insert before/around: the outermost label of a labeled statement, or the statement. */
+    private static Statement outermostLabel(Statement stmt) {
+        while(stmt.getParent() instanceof LabeledStatement labeled)
+            stmt = labeled;
+        return stmt;
     }
 
     private boolean isTargetInLoopBody(Expression target, Statement parentStmt) {
@@ -180,7 +209,7 @@ public class ProbeInjector {
         Statement endMarker = addMarker(markerRewrite, pLoc, MARKER_END+startLine, startLine, endLine, markerEndMap);
 
         //Add a break route between the markers.
-        Expression copied = (Expression)ASTNode.copySubtree(ast, cond);
+        Expression copied = mapper.copy(cond);
         TreePath path = probe.getPath(cond);
         IfStatement ifStmt = createIfStmtWithNegatedCondition(copied, path);
         replaceWithProbeName(probe.getName(), path.getTop(), ifStmt);
@@ -231,7 +260,7 @@ public class ProbeInjector {
 
         Expression cond = doStmt.getExpression();
         TreePath path = probe.getPath(cond);
-        Expression copied = (Expression)ASTNode.copySubtree(ast, cond);
+        Expression copied = mapper.copy(cond);
         IfStatement ifStmt = createIfStmtWithNegatedCondition(copied, path);
         replaceWithProbeName(probe.getName(), path.getTop(), ifStmt);
         Block body = (Block)toggleStmt.getThenStatement();
@@ -247,9 +276,10 @@ public class ProbeInjector {
     }
 
     private Statement createToggleDeclaration(String toggleName, Statement stmt) {
+        stmt = outermostLabel(stmt);
         ListRewrite markerRewrite = CodeUtils.getListRewrite(rewrite, stmt);
         if(markerRewrite == null) {
-            ASTNode copied = ASTNode.copySubtree(ast, stmt);
+            ASTNode copied = mapper.copy(stmt);
             Block block = ast.newBlock();
             rewrite.replace(stmt, block, null);
             block.statements().add(copied);
@@ -258,6 +288,7 @@ public class ProbeInjector {
 
         VariableDeclarationFragment vdf = ast.newVariableDeclarationFragment();
         vdf.setName(ast.newSimpleName(toggleName));
+        mapper.addName(toggleName);
         vdf.setInitializer(ast.newBooleanLiteral(false));
         VariableDeclarationStatement vds = ast.newVariableDeclarationStatement(vdf);
         vds.setType(ast.newPrimitiveType(PrimitiveType.BOOLEAN));
@@ -319,6 +350,9 @@ public class ProbeInjector {
         ListRewrite markerRewrite = getMarkerRewrite(probe, loc, body);
         TreePath path = probe.getPath(forStmt);
         if(ForStatement.INITIALIZERS_PROPERTY.equals(path.getLocation())) {
+            //The variables are assigned in the loop after the relocation, so that a class or a lambda cannot use them.
+            if(isUsedInLoopCode(forStmt))
+                return;
             injectProbeInForInitializer(probe, forStmt, forInitMap, forExprMap,forUpdMap, markerRewrite);
         } else if(ForStatement.EXPRESSION_PROPERTY.equals(path.getLocation())) {
             injectProbeInForExpression(probe, forStmt, forExprMap, markerRewrite);
@@ -328,6 +362,34 @@ public class ProbeInjector {
             //If it's not one of the aboves, it shouldn't do anything.
             return;
         }
+    }
+
+    /** Whether a variable declared in the for statement is used in a class or a lambda in the statement. */
+    private static boolean isUsedInLoopCode(ForStatement forStmt) {
+        Set<IBinding> variables = new HashSet<>();
+        for(Expression init : (List<Expression>)forStmt.initializers()) {
+            if(init instanceof VariableDeclarationExpression vde) {
+                for(VariableDeclarationFragment vdf : (List<VariableDeclarationFragment>)vde.fragments())
+                    variables.add(vdf.resolveBinding());
+            }
+        }
+        return isUsedInInnerCode(forStmt, variables);
+    }
+
+    private static boolean isUsedInInnerCode(ASTNode top, Set<? extends IBinding> variables) {
+        boolean[] isUsed = { false };
+        top.accept(new ASTVisitor() {
+            @Override
+            public boolean visit(SimpleName name) {
+                if(name.resolveBinding() == null || !variables.contains(name.resolveBinding()))
+                    return true;
+                for(ASTNode node = name; node != top && node != null; node = node.getParent())
+                    isUsed[0] |= node instanceof LambdaExpression || node instanceof AbstractTypeDeclaration
+                        || node instanceof AnonymousClassDeclaration;
+                return true;
+            }
+        });
+        return isUsed[0];
     }
 
     private void relocateForInit(ForStatement forStmt, Statement startMarker,
@@ -347,12 +409,26 @@ public class ProbeInjector {
         List<ExpressionStatement> copiedInitializers = forInitMap.get(forStmt).statements();
         if(forStmt.initializers().size() > 0 &&
             forStmt.initializers().get(0) instanceof VariableDeclarationExpression vde) {
+            //for (final int n = size(); ...): the variable gets its value in the body.
+            for(IExtendedModifier modifier : (List<IExtendedModifier>)vde.modifiers()) {
+                if(modifier instanceof Modifier m && m.isFinal())
+                    rewrite.remove(m, null);
+            }
             ListRewrite initRewrite = rewrite.getListRewrite(toggleStmt.getThenStatement(), Block.STATEMENTS_PROPERTY);
             //For the single VDE, separate each initialization part as an assignment.
             List<VariableDeclarationFragment> orgInitializers = (List<VariableDeclarationFragment>)vde.fragments();
             for(VariableDeclarationFragment vdf : orgInitializers) {
                 Expression init = vdf.getInitializer();
-                Expression copied = (Expression)ASTNode.copySubtree(ast, init);
+                if(init == null) {
+                    //e.g., for (Node next, c = n.getFirstChild(); ...): nothing to relocate, but keep the
+                    //list aligned with the fragment indices. Give it a default value: once the updaters are moved
+                    //into the body, javac can no longer see that it is assigned before use.
+                    copiedInitializers.add(null);
+                    rewrite.set(vdf, VariableDeclarationFragment.INITIALIZER_PROPERTY,
+                        createDefaultLiteral(vde.getType()), null);
+                    continue;
+                }
+                Expression copied = mapper.copy(init);
                 Assignment assign = ast.newAssignment();
                 assign.setLeftHandSide(ast.newSimpleName(vdf.getName().getIdentifier()));
                 assign.setRightHandSide(copied);
@@ -364,7 +440,7 @@ public class ProbeInjector {
             //For a list of expresions, move them outside of the for statement.
             ListRewrite initRewrite = CodeUtils.getListRewrite(rewrite, forStmt);
             for(Expression init : (List<Expression>)forStmt.initializers()) {
-                Expression copiedInit = (Expression)ASTNode.copySubtree(ast, init);
+                Expression copiedInit = mapper.copy(init);
                 ExpressionStatement exprStmt = ast.newExpressionStatement(copiedInit);
                 initRewrite.insertBefore(exprStmt, toggleEndMarker, null);
                 copiedInitializers.add(exprStmt);
@@ -444,8 +520,16 @@ public class ProbeInjector {
 
     private IfStatement relocateForExpr(ForStatement forStmt, TreePath path,
             Map<ForStatement, LocationInfo> forExprMap, ListRewrite markerRewrite, Statement endMarker) {
-        Expression copied = (Expression) ASTNode.copySubtree(ast, forStmt.getExpression());
+        //for (...; ; ...) or for (...; true; ...): no exit through the condition. Keep the if statement as the
+        //location for later probes, but without a break, otherwise the loop can complete normally for javac
+        //(e.g., "missing return statement" after an endless for loop).
+        Expression orgCond = forStmt.getExpression();
+        boolean alwaysTrue = orgCond == null || (orgCond instanceof BooleanLiteral bl && bl.booleanValue());
+        Expression copied = orgCond == null ? ast.newBooleanLiteral(true)
+            : mapper.copy(orgCond);
         IfStatement ifStmt = createIfStmtWithNegatedCondition(copied, path);
+        if(alwaysTrue)
+            ((Block)ifStmt.getThenStatement()).statements().clear();
 
         //If init. was relocated, ifStmt should go after the stored toggleStmt.
         if (forExprMap.containsKey(forStmt)) {
@@ -510,7 +594,7 @@ public class ProbeInjector {
 
         List<Expression> updaters = (List<Expression>) forStmt.updaters();
         for(Expression updater : updaters) {
-            Expression copied = (Expression)ASTNode.copySubtree(ast, updater);
+            Expression copied = mapper.copy(updater);
             ExpressionStatement exprStmt = ast.newExpressionStatement(copied);
             markerRewrite.insertLast(exprStmt, null);
             forUpdMap.get(forStmt).statements().add(exprStmt);
@@ -578,17 +662,14 @@ public class ProbeInjector {
     }
 
     private ListRewrite getMarkerRewrite(Probe probe, ASTNode loc, Statement body) {
-        //If listRewrite is not null, the body is relocated, so use the new body's listRewrite.
-        ListRewrite markerRewrite = listRewrite;
-        if(markerRewrite == null) {
-            if(!(body instanceof Block)) {
-                relocateStmtToBlock(probe, body, loc);
-                markerRewrite = listRewrite;
-            } else {
-                markerRewrite = rewrite.getListRewrite(body, Block.STATEMENTS_PROPERTY);
-            }
+        //listRewrite can be set for the block around the loop, if the loop itself was a body without braces
+        //(e.g., if(a) while(b); ), so that it is not used here: the markers belong to the body of the loop.
+        if(!(body instanceof Block)) {
+            listRewrite = null;
+            relocateStmtToBlock(probe, body, loc);
+            return listRewrite;
         }
-        return markerRewrite;
+        return rewrite.getListRewrite(body, Block.STATEMENTS_PROPERTY);
     }
 
     private IfStatement createIfStmtWithNegatedCondition(Expression cond, TreePath path) {
@@ -640,11 +721,12 @@ public class ProbeInjector {
 
     private ASTNode addBlock(Statement stmt, Probe p) {
         Block block = ast.newBlock();
-        ASTNode newStmt = ASTNode.copySubtree(ast, stmt);
+        ASTNode newStmt = mapper.copy(stmt);
         replaceWithProbeName(p.getName(), p.getPath(stmt), newStmt);
         rewrite.replace(stmt, block, null);
         CodeUtils.replaceNodeInAST(stmt, block);
         block.statements().add(stmt);
+        mapper.addCopied(stmt);
 
         return stmt;
     }
@@ -658,26 +740,19 @@ public class ProbeInjector {
     }
 
     private void injectProbe(Probe p, int mode) {
+        mapper.addName(p.getName());
         if(listRewrite == null)
             listRewrite = CodeUtils.getListRewrite(rewrite, p.getLocation().getLocNode());
 
         //If probe contains a child probe about non-initialized name, add a default init.
         if(nonInitMap.containsKey(p)) {
-            VariableDeclarationFragment vdf = nonInitMap.get(p);
-            Type type = null;
-            if(vdf.getParent() instanceof VariableDeclarationStatement vds) {
-                type = vds.getType();
-            } else if(vdf.getParent() instanceof VariableDeclarationExpression vde) {
-                type = vde.getType();
-            }
-            if(type != null && vdf.getInitializer() == null) {
-                Expression defaultLiteral = createDefaultLiteral(type);
-                rewrite.set(vdf, VariableDeclarationFragment.INITIALIZER_PROPERTY, defaultLiteral, null);
-            }
+            addDefaultInitializer(nonInitMap.get(p));
         }
 
+        initializeAssigned(p.getTarget());
+
         //Update child probes included in the expression.
-        Expression newNode = (Expression)ASTNode.copySubtree(ast, p.getTarget());
+        Expression newNode = mapper.copy(p.getTarget());
 
         //Replace the target with the new variable.
         if(p.getParent() == null)
@@ -707,6 +782,8 @@ public class ProbeInjector {
 
         //TODO: need to handle a case that loc is a field declaration.
         if(mode == MODE_FIELD) {
+            //No statement can be used here to evaluate an operand conditionally.
+            p.getChildren().removeIf(child -> isConditionalPart(getDirectChild(child.getTarget(), p.getTarget())));
             injectChildProbes(p, mode);
         } else if(isBooleanExpression(p.getTarget())) {
             injectProbeForBooleanExpr(p, (InfixExpression)p.getTarget(), mode);
@@ -719,23 +796,50 @@ public class ProbeInjector {
         }
     }
 
+    /** Not for a variable which is used in a class or a lambda: with two values, it is not effectively final. */
+    private void addDefaultInitializer(VariableDeclarationFragment vdf) {
+        if(vdf.getInitializer() == null && vdf.getParent() instanceof VariableDeclarationStatement vds
+            && !Modifier.isFinal(vds.getModifiers()) && vdf.resolveBinding() != null
+            && !isUsedInInnerCode(vds.getParent(), Set.of(vdf.resolveBinding()))) {
+            Type type = vdf.extraDimensions().isEmpty() ? vds.getType() : null;
+            rewrite.set(vdf, VariableDeclarationFragment.INITIALIZER_PROPERTY, createDefaultLiteral(type), null);
+        }
+    }
+
+    /**
+     * Add default values to the variables without an initial value, which are assigned in the expression. After
+     * a && (c = f()) > 0 && c < 9 is separated into probes, the compiler does not know that c has a value.
+     */
+    private void initializeAssigned(Expression target) {
+        target.accept(new ASTVisitor() {
+            @Override
+            public boolean visit(Assignment node) {
+                if(node.getLeftHandSide() instanceof SimpleName name && name.resolveBinding() instanceof IVariableBinding variable
+                    && cu.findDeclaringNode(variable) instanceof VariableDeclarationFragment vdf)
+                    addDefaultInitializer(vdf);
+                return true;
+            }
+        });
+    }
+
     private void injectChildProbes(Probe p, int mode) {
+        p.getChildren().removeIf(child -> !canEvaluateFirst(child.getTarget(), p.getTarget()));
         ASTNode currBlock = getBlockNode(p.getTarget());
-        for(int i = 0; i < p.getChildren().size(); i++) {
-            Probe child = p.getChildren().get(i);
+        ListRewrite savedListRewrite = listRewrite;
+        for(Probe child : p.getChildren()) {
             ASTNode childBlock = getBlockNode(child.getTarget());
             if(childBlock != currBlock) {
                 ASTNode orgNode = p.getTarget();
                 ASTNode newNode = p.getTargetInProbe();
                 updateChildProbe(child, orgNode, newNode);
             } else {
-                ProbeLocation pLoc = i == 0 ?
-                new ProbeLocation(p.getProbeNode(), ProbeLocation.INSERT_BEFORE) :
-                new ProbeLocation(p.getChildren().get(i-1).getProbeNode(), ProbeLocation.INSERT_AFTER);
-                child.setLocation(pLoc);
+                //The previous child can be in another block, e.g., g() in f(new X() { ... }, g()).
+                listRewrite = savedListRewrite;
+                child.setLocation(new ProbeLocation(p.getProbeNode(), ProbeLocation.INSERT_BEFORE));
             }
             injectProbe(child, mode);
         }
+        listRewrite = savedListRewrite;
     }
 
     private void updateChildProbe(Probe child, ASTNode orgNode, ASTNode newNode) {
@@ -756,100 +860,136 @@ public class ProbeInjector {
         return null;
     }
 
+    /**
+     * Operands of && and || are evaluated in order, each one only if the previous one does not decide the result.
+     * Probes of an operand are put in an if statement on the probe of the previous operand.
+     * If there is no probe for the previous operand (e.g., its line is not covered), the condition is unknown:
+     * the remaining operands stay as they are in the original expression.
+     */
     private void injectProbeForBooleanExpr(Probe p, InfixExpression target, int mode) {
-        Probe leftOperand = null;
-        Probe rightOperand = null;
-        List<Probe> extOperands = new ArrayList<>();
-        boolean evalIfTrue = target.getOperator().equals(InfixExpression.Operator.CONDITIONAL_AND);
+        List<Expression> operands = new ArrayList<>();
+        operands.add(target.getLeftOperand());
+        operands.add(target.getRightOperand());
+        operands.addAll((List<Expression>)target.extendedOperands());
+        Map<ASTNode, List<Probe>> operandProbes = new HashMap<>();
         for(Probe child : p.getChildren()) {
-            StructuralPropertyDescriptor desc = child.getPath().getLocation();
-            if(desc.equals(InfixExpression.LEFT_OPERAND_PROPERTY)) {
-                leftOperand = child;
-            } else if(desc.equals(InfixExpression.RIGHT_OPERAND_PROPERTY)) {
-                rightOperand = child;
-            } else if(desc.equals(InfixExpression.EXTENDED_OPERANDS_PROPERTY)) {
-                extOperands.add(child);
+            if(canEvaluateFirst(child.getTarget(), target))
+                operandProbes.computeIfAbsent(getDirectChild(child.getTarget(), target), k -> new ArrayList<>()).add(child);
+        }
+
+        boolean evalIfTrue = target.getOperator().equals(InfixExpression.Operator.CONDITIONAL_AND);
+        ASTNode currBlock = getBlockNode(target);
+        ASTNode parentProbeNode = p.getProbeNode();
+        ListRewrite savedListRewrite = listRewrite;
+        ListRewrite currListRewrite = listRewrite;
+        //Declarations go before the outermost if statement (or the parent, if there is none).
+        ASTNode declLoc = parentProbeNode;
+        Block block = null;
+        Probe previous = null;
+        for(int i = 0; i < operands.size(); i++) {
+            Expression operand = operands.get(i);
+            List<Probe> children = operandProbes.getOrDefault(operand, List.of());
+            if(i > 0) {
+                if(previous == null)
+                    break;
+                if(children.isEmpty())
+                    break;
+                IfStatement ifStmt = createIfStatement(previous.getName(), evalIfTrue);
+                if(block == null) {
+                    currListRewrite.insertBefore(ifStmt, parentProbeNode, null);
+                    declLoc = ifStmt;
+                } else {
+                    currListRewrite.insertLast(ifStmt, null);
+                }
+                block = (Block)ifStmt.getThenStatement();
+                currListRewrite = rewrite.getListRewrite(block, Block.STATEMENTS_PROPERTY);
+            }
+            previous = null;
+            for(Probe child : children) {
+                boolean isOperand = child.getTarget() == operand;
+                if(getBlockNode(child.getTarget()) != currBlock) {
+                    //In a block of the operand (e.g., a lambda body), which is evaluated with the operand.
+                    updateChildProbe(child, target, p.getTargetInProbe());
+                    injectProbe(child, mode);
+                    continue;
+                }
+                if(i == 0) {
+                    child.setLocation(new ProbeLocation(parentProbeNode, ProbeLocation.INSERT_BEFORE));
+                    listRewrite = currListRewrite;
+                    injectProbe(child, mode);
+                } else {
+                    Type type = isOperand ? ast.newPrimitiveType(PrimitiveType.BOOLEAN) : createTypeNode(child.getTarget());
+                    Expression initValue = isOperand ? ast.newBooleanLiteral(evalIfTrue) : createDefaultLiteral(type);
+                    Statement decl = mode == MODE_ASSIGN_ONLY ? createAssignment(child, type, initValue)
+                        : createVariableDeclaration(child, type, initValue);
+                    savedListRewrite.insertBefore(decl, declLoc, null);
+                    child.setLocation(new ProbeLocation(block, ProbeLocation.INSERT_LAST));
+                    listRewrite = currListRewrite;
+                    injectProbe(child, MODE_SHORT_CIRCUIT);
+                }
+                if(isOperand)
+                    previous = child;
             }
         }
-        if(leftOperand != null && rightOperand != null) {
-            injectProbeForBooleanExpr(leftOperand, rightOperand, extOperands, evalIfTrue, mode);
-        } else {
-            injectChildProbes(p, mode);
-        }
+        listRewrite = savedListRewrite;
     }
 
-    private void injectProbeForBooleanExpr(Probe leftOperand, Probe rightOperand, List<Probe> extOperands, boolean evalIfTrue, int mode) {
-        ListRewrite savedListRewrite = listRewrite;
+    /** The child node of {@code top} which contains {@code node}. */
+    private static ASTNode getDirectChild(ASTNode node, ASTNode top) {
+        while(node != null && node.getParent() != top)
+            node = node.getParent();
+        return node;
+    }
 
-        //Inject leftOperand probe before the parent.
-        ASTNode parentProbeNode = leftOperand.getParent().getProbeNode();
-        ProbeLocation pLoc = new ProbeLocation(parentProbeNode, ProbeLocation.INSERT_BEFORE);
-        leftOperand.setLocation(pLoc);
-        injectProbe(leftOperand, mode);
-
-        //Add a VDS or Assignment and inject a probe for rightOperand before the parent.
-        String condVarName = leftOperand.getName();
-        PrimitiveType bool = ast.newPrimitiveType(PrimitiveType.BOOLEAN);
-        Statement rhs = null;
-        if(mode == MODE_ASSIGN_ONLY) {
-            rhs = createAssignment(rightOperand, bool, ast.newBooleanLiteral(evalIfTrue));
-        } else {
-            rhs = createVariableDeclaration(rightOperand, bool, ast.newBooleanLiteral(evalIfTrue));
+    /** Whether the evaluation of the node depends on the other operands of its parent expression. */
+    private static boolean isConditionalPart(ASTNode node) {
+        if(node == null)
+            return false;
+        StructuralPropertyDescriptor desc = node.getLocationInParent();
+        if(node.getParent() instanceof InfixExpression infix) {
+            return (infix.getOperator().equals(InfixExpression.Operator.CONDITIONAL_AND)
+                || infix.getOperator().equals(InfixExpression.Operator.CONDITIONAL_OR))
+                && !InfixExpression.LEFT_OPERAND_PROPERTY.equals(desc);
         }
-        listRewrite.insertBefore(rhs, parentProbeNode, null);
+        return ConditionalExpression.THEN_EXPRESSION_PROPERTY.equals(desc)
+            || ConditionalExpression.ELSE_EXPRESSION_PROPERTY.equals(desc);
+    }
 
-        IfStatement ifStmt = createIfStatement(condVarName, evalIfTrue);
-        listRewrite.insertBefore(ifStmt, parentProbeNode, null);
-        Block block = (Block)ifStmt.getThenStatement();
-
-        listRewrite = rewrite.getListRewrite(block, Block.STATEMENTS_PROPERTY);
-        pLoc = new ProbeLocation(block, ProbeLocation.INSERT_LAST);
-        rightOperand.setLocation(pLoc);
-        injectProbe(rightOperand, MODE_SHORT_CIRCUIT);
-
-        //Add probes for extended operands.
-        condVarName = rightOperand.getName();
-        for(Probe operand : extOperands) {
-            //Add a VDS before the outermost if statement.
-            Statement ext = null;
-            if(mode == MODE_ASSIGN_ONLY) {
-                ext = createAssignment(operand, bool, ast.newBooleanLiteral(evalIfTrue));
-            } else {
-                bool = ast.newPrimitiveType(PrimitiveType.BOOLEAN);
-                ext = createVariableDeclaration(operand, bool, ast.newBooleanLiteral(evalIfTrue));
-            }
-            savedListRewrite.insertBefore(ext, ifStmt, null);
-
-            //Then add an if statement to the current block.
-            IfStatement newIfStmt = createIfStatement(condVarName, evalIfTrue);
-            listRewrite.insertLast(newIfStmt, null);
-            block = (Block)newIfStmt.getThenStatement();
-
-            listRewrite = rewrite.getListRewrite(block, Block.STATEMENTS_PROPERTY);
-            pLoc = new ProbeLocation(block, ProbeLocation.INSERT_LAST);
-            operand.setLocation(pLoc);
-            injectProbe(operand, MODE_SHORT_CIRCUIT);
-            condVarName = operand.getName();
+    /**
+     * A probe evaluates its target before the expression {@code top} (the target of the parent probe, or {@code null}
+     * for the whole statement). It cannot, if an expression between them without a probe decides whether the
+     * target is evaluated: a == null || a.b() would throw an exception.
+     */
+    private static boolean canEvaluateFirst(ASTNode target, ASTNode top) {
+        for(ASTNode node = target; node.getParent() != null && node.getParent() != top; node = node.getParent()) {
+            if(node instanceof Statement || node instanceof LambdaExpression || node.getParent() instanceof LambdaExpression
+                || node.getParent() instanceof BodyDeclaration)
+                return true;
+            if(isConditionalPart(node))
+                return false;
         }
-
-        //Restore listRewrite.
-        listRewrite = savedListRewrite;
+        return true;
     }
 
     private void injectProbeForConditionalExpr(Probe p, int mode) {
         Probe condExpr = null;
         Probe thenExpr = null;
         Probe elseExpr = null;
+        p.getChildren().removeIf(child -> !canEvaluateFirst(child.getTarget(), p.getTarget()));
         for(Probe child : p.getChildren()) {
             StructuralPropertyDescriptor desc = child.getPath().getLocation();
             if(desc.equals(ConditionalExpression.THEN_EXPRESSION_PROPERTY)) {
                 thenExpr = child;
             } else if(desc.equals(ConditionalExpression.ELSE_EXPRESSION_PROPERTY)) {
                 elseExpr = child;
-            } else if(desc.equals(ConditionalExpression.EXPRESSION_PROPERTY)) {
+            } else if(desc.equals(ConditionalExpression.EXPRESSION_PROPERTY)
+                && child.getTarget() == ((ConditionalExpression)p.getTarget()).getExpression()) {
                 condExpr = child;
             }
         }
+        //Without the probe of the condition, it is unknown which one is evaluated.
+        if(condExpr == null)
+            p.getChildren().removeIf(child -> isConditionalPart(getDirectChild(child.getTarget(), p.getTarget())));
         if(condExpr != null && (thenExpr != null || elseExpr != null))
             injectProbeForConditionalExpr(condExpr, thenExpr, elseExpr, mode);
         else
@@ -921,23 +1061,32 @@ public class ProbeInjector {
         ProbeLocation pLoc = null;
         if(lambda.getBody() instanceof Expression body) {
             //For an expression body, create a block for it.
-            ReturnStatement returnStmt = ast.newReturnStatement();
-            Expression newExpr = (Expression)ASTNode.copySubtree(ast, body);
-            returnStmt.setExpression(newExpr);
+            Expression newExpr = mapper.copy(body);
+            Statement newBody = null;
+            StructuralPropertyDescriptor desc = null;
+            if(CodeUtils.isVoid((LambdaExpression)p.getTarget())) {
+                newBody = ast.newExpressionStatement(newExpr);
+                desc = ExpressionStatement.EXPRESSION_PROPERTY;
+            } else {
+                ReturnStatement returnStmt = ast.newReturnStatement();
+                returnStmt.setExpression(newExpr);
+                newBody = returnStmt;
+                desc = ReturnStatement.EXPRESSION_PROPERTY;
+            }
             Block block = ast.newBlock();
-            block.statements().add(returnStmt);
+            block.statements().add(newBody);
             rewrite.replace(lambda.getBody(), block, null);
             listRewrite = rewrite.getListRewrite(block, Block.STATEMENTS_PROPERTY);
 
-            p.setProbeNode(returnStmt, returnStmt); //update to new copied body.
+            p.setProbeNode(newBody, newBody); //update to new copied body.
             for(Probe child : p.getChildren()) {
                 TreePath targetPath = CodeUtils.findTreePath(child.getTarget(), (LambdaExpression)p.getTarget());
-                //If the target is the body itself, it should be matched to return's expression.
+                //If the target is the body itself, it should be matched to the expression of the statement.
                 if(targetPath.getLocation().equals(LambdaExpression.BODY_PROPERTY)) {
-                    targetPath.setLocation(ReturnStatement.EXPRESSION_PROPERTY);
+                    targetPath.setLocation(desc);
                 }
                 child.setPath(targetPath);
-                pLoc = new ProbeLocation(returnStmt, ProbeLocation.INSERT_BEFORE);
+                pLoc = new ProbeLocation(newBody, ProbeLocation.INSERT_BEFORE);
                 child.setLocation(pLoc);
                 injectProbe(child, mode);
             }
@@ -1019,9 +1168,28 @@ public class ProbeInjector {
 
     private boolean isCastRequired(ITypeBinding tb, Expression expr) {
         if(expr instanceof MethodInvocation invoc) {
+            //An initializer of a declared variable gets the declared type (createTypeNode), the same target
+            //type as in the original code, so no cast is needed.
+            if(isDeclaredInitializer(expr))
+                return false;
             IMethodBinding mb = invoc.resolveMethodBinding();
+            //A generic method without explicit type arguments (e.g. Maps.newHashMap()) infers its type
+            //arguments from the target type. Inside a cast there is no target type, so (HashMap<N, X>)(...)
+            //becomes HashMap<Object, Object> and does not compile; the declaration's type is the inferred one.
+            if(mb != null && invoc.typeArguments().isEmpty() && mb.getMethodDeclaration().isGenericMethod())
+                return false;
             ITypeBinding ret = mb != null ? mb.getMethodDeclaration().getReturnType() : null;
             return isCastRequired(ret, tb);
+        }
+        return false;
+    }
+
+    private static boolean isDeclaredInitializer(Expression expr) {
+        if(expr.getParent() instanceof VariableDeclarationFragment vdf && expr.equals(vdf.getInitializer())) {
+            ASTNode parent = vdf.getParent();
+            return parent instanceof VariableDeclarationStatement
+                || parent instanceof VariableDeclarationExpression
+                || parent instanceof FieldDeclaration;
         }
         return false;
     }
@@ -1083,10 +1251,11 @@ public class ProbeInjector {
                 addImportDeclarations();
             }
             TextEdit edits = rewrite.rewriteAST(doc, JavaCore.getDefaultOptions());
+            mapper.setEdits(edits, doc.getLength());
             edits.apply(doc);
             newSource = doc.get();
             Files.writeString(outFilePath, newSource);
-            matcher.computeLineMapping(CodeUtils.getCompilationUnit(newSource));
+            matcher = mapper.createMatcher(newSource);
         } catch (MalformedTreeException | BadLocationException e) {
             e.printStackTrace();
         } catch (IOException e) {
@@ -1119,6 +1288,20 @@ public class ProbeInjector {
             @Override
             public boolean visit(PackageDeclaration node) {
                 packageNames.add(node.getName().toString());
+                return false;
+            }
+
+            //Types referred to by simple name (declared, same-package, imported): see CodeUtils.getTypeNode.
+            @Override
+            public boolean visit(SimpleName node) {
+                if(node.getParent() instanceof org.eclipse.jdt.core.dom.QualifiedName qn && qn.getName() == node)
+                    return false;
+                if(node.resolveBinding() instanceof ITypeBinding tb && !tb.isRecovered() && !tb.isTypeVariable()
+                    && !tb.isPrimitive() && !tb.isArray()) {
+                    String qualified = tb.getErasure().getQualifiedName();
+                    if(qualified != null && !qualified.isEmpty())
+                        boundTypes.add(qualified);
+                }
                 return false;
             }
         });
@@ -1161,6 +1344,7 @@ public class ProbeInjector {
             }
         }
         SimpleName name = ast.newSimpleName(markerName);
+        mapper.addName(markerName);
         VariableDeclarationFragment vdf = ast.newVariableDeclarationFragment();
         vdf.setName(name);
         vdf.setInitializer(ast.newNumberLiteral(String.valueOf(endLine)));
@@ -1186,16 +1370,19 @@ public class ProbeInjector {
         //For wildcard type, need to use it's bound, or Object if there is none.
         if(tb != null) {
             if(expr.getParent() instanceof VariableDeclarationFragment vdf){
-                //For an initializer of VDF, use VDF's type.
-                if(expr.equals(vdf.getInitializer())) {
+                //For an initializer of VDF, use VDF's type; not for an unboxed initializer (int i = getInteger()):
+                //the probe keeps the boxed value, so a null is stored and the NPE names the probe variable.
+                if(expr.equals(vdf.getInitializer()) && !expr.resolveUnboxing()) {
                     ASTNode parent = vdf.getParent();
                     Type t = null;
                     if(parent instanceof VariableDeclarationStatement vds) {
                         t = vds.getType();
                     } else if(parent instanceof VariableDeclarationExpression vde) {
                         t = vde.getType();
+                    } else if(parent instanceof FieldDeclaration fd) {
+                        t = fd.getType();
                     }
-                    if(vdf.extraDimensions().size() > 0)
+                    if(t != null && vdf.extraDimensions().size() > 0)
                         t = createArrayType(t, vdf.extraDimensions());
                     if(t != null)
                         return (Type)ASTNode.copySubtree(ast, t);
@@ -1204,7 +1391,7 @@ public class ProbeInjector {
                 ITypeBinding[] bounds = tb.getTypeBounds();
                 tb = bounds.length > 0 ? bounds[0] : null;
             }
-            return CodeUtils.getTypeNode(ast, tb, packageName, importedClasses, missingClasses);
+            return CodeUtils.getTypeNode(ast, tb, packageName, importedClasses, missingClasses, boundTypes);
         } else {
             return ast.newSimpleType(ast.newName("Object"));
         }

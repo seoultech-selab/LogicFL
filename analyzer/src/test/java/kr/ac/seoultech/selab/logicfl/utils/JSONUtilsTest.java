@@ -19,7 +19,7 @@ import logicfl.coverage.CoverageInfo;
 import logicfl.coverage.NPETrace;
 import logicfl.coverage.TestInfo;
 import logicfl.probe.LineMatcher;
-import logicfl.probe.ProbeRange;
+import logicfl.probe.LineRange;
 import logicfl.utils.Configuration;
 import logicfl.utils.JSONUtils;
 
@@ -52,13 +52,13 @@ public class JSONUtilsTest {
     void testLoadExportLineInfo() {
         Map<String, LineMatcher> matchers = new HashMap<>();
         LineMatcher matcher = new LineMatcher();
-        matcher.addProbeRange(new ProbeRange(13, 16, 13, 16, 16, 3));
-        matcher.addProbeRange(new ProbeRange(17, 20, 14, 14, 20, 6));
+        matcher.addRange(new LineRange(1, 1, false));
+        matcher.addRange(new LineRange(13, 12, true));
         matchers.put("person1", matcher);
 
         matcher = new LineMatcher();
-        matcher.addProbeRange(new ProbeRange(12, 15, 12, 12, 15, 3));
-        matcher.addProbeRange(new ProbeRange(16, 20, 13, 13, 20, 7));
+        matcher.addRange(new LineRange(1, 1, false));
+        matcher.addRange(new LineRange(16, 13, false));
         matchers.put("example1", matcher);
 
         JSONUtils.exportLineInfo(matchers, Paths.get(LINE_INFO_FILE));
@@ -67,8 +67,11 @@ public class JSONUtilsTest {
         JSONUtils.loadLineMatcher(storedMatchers, Paths.get(LINE_INFO_FILE));
 
         assertTrue(storedMatchers.containsKey("person1"));
-        assertEquals(2, storedMatchers.get("person1").getProbeRanges().size());
+        assertEquals(2, storedMatchers.get("person1").getRanges().size());
+        assertEquals(5, storedMatchers.get("person1").getOriginalLine(5));
+        assertEquals(12, storedMatchers.get("person1").getOriginalLine(15));
         assertTrue(storedMatchers.containsKey("example1"));
+        assertEquals(15, storedMatchers.get("example1").getOriginalLine(18));
     }
 
     @Test

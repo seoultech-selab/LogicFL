@@ -1,0 +1,9 @@
+{
+    "passed.classes": [],
+    "failed.classes": ["sample.cast.CastExamplesTest"],
+    "failed.tests": [{
+        "class": "sample.cast.CastExamplesTest",
+        "name": "testNewContainer",
+        "message": ""
+    }]
+}

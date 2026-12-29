@@ -24,7 +24,7 @@ import logicfl.coverage.CoverageInfo;
 import logicfl.coverage.NPETrace;
 import logicfl.coverage.TestInfo;
 import logicfl.probe.LineMatcher;
-import logicfl.probe.ProbeRange;
+import logicfl.probe.LineRange;
 
 public class JSONUtils {
 
@@ -189,18 +189,14 @@ public class JSONUtils {
                     JSONObject classInfo = classesArray.getJSONObject(i);
                     String classId = classInfo.getString("classId");
                     LineMatcher matcher = new LineMatcher();
-                    JSONArray ranges = classInfo.getJSONArray("probe_ranges");
+                    JSONArray ranges = classInfo.getJSONArray("line_ranges");
 
                     for (int j = 0; j < ranges.length(); j++) {
                         JSONObject range = ranges.getJSONObject(j);
-                        ProbeRange probeRange = new ProbeRange(
-                                range.getInt(ProbeRange.K_START_LINE),
-                                range.getInt(ProbeRange.K_END_LINE),
-                                range.getInt(ProbeRange.K_ORG_LINE_START),
-                                range.getInt(ProbeRange.K_ORG_LINE_END),
-                                range.getInt(ProbeRange.K_PROBED_LINE_END),
-                                range.getInt(ProbeRange.K_OFFSET));
-                        matcher.addProbeRange(probeRange);
+                        matcher.addRange(new LineRange(
+                                range.getInt(LineRange.K_START_LINE),
+                                range.getInt(LineRange.K_ORG_LINE),
+                                range.getBoolean(LineRange.K_SAME_LINE)));
                     }
                     matchers.put(classId, matcher);
                 }
@@ -219,18 +215,14 @@ public class JSONUtils {
             JSONObject classInfo = new JSONObject();
             classInfo.put("classId", classId);
             JSONArray ranges = new JSONArray();
-            classInfo.put("probe_ranges", ranges);
-            LineMatcher matcher = matchers.get(classId);
-            matcher.getProbeRanges().forEach((startLine, probeRange) -> {
+            classInfo.put("line_ranges", ranges);
+            for (LineRange range : matchers.get(classId).getRanges()) {
                 JSONObject node = new JSONObject();
-                node.put(ProbeRange.K_START_LINE, probeRange.getStartLine());
-                node.put(ProbeRange.K_END_LINE, probeRange.getEndLine());
-                node.put(ProbeRange.K_ORG_LINE_START, probeRange.getOrgLineStart());
-                node.put(ProbeRange.K_ORG_LINE_END, probeRange.getOrgLineEnd());
-                node.put(ProbeRange.K_PROBED_LINE_END, probeRange.getProbedLineEnd());
-                node.put(ProbeRange.K_OFFSET, probeRange.getOffset());
+                node.put(LineRange.K_START_LINE, range.startLine());
+                node.put(LineRange.K_ORG_LINE, range.orgLine());
+                node.put(LineRange.K_SAME_LINE, range.sameLine());
                 ranges.put(node);
-            });
+            }
             infoArray.put(classInfo);
         }
 

@@ -1,0 +1,9 @@
+{
+    "passed.classes": [],
+    "failed.classes": ["sample.oob.BacktrackExamplesTest"],
+    "failed.tests": [{
+        "class": "sample.oob.BacktrackExamplesTest",
+        "name": "testSlotName",
+        "message": ""
+    }]
+}

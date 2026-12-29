@@ -1,0 +1,16 @@
+{
+    "coverage": [
+        {
+            "covered": [ 6, 10, 11, 12, 13 ],
+            "className": "sample.Sample4Test"
+        },
+        {
+            "covered": [ 10, 11, 12, 13, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26, 28, 29, 35, 37, 38, 39, 41, 42, 43, 47, 48, 50, 51, 54, 55, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 68, 71, 72, 73, 74, 75, 76, 77, 78 ],
+            "className": "sample.Sample4"
+        }
+    ],
+    "classes": [
+        "sample.Sample4",
+        "sample.Sample4Test"
+    ]
+}

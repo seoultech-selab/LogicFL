@@ -10,9 +10,12 @@ import java.util.Stack;
 import java.util.TreeMap;
 
 import org.eclipse.jdt.core.dom.ASTNode;
+import org.eclipse.jdt.core.dom.BodyDeclaration;
+import org.eclipse.jdt.core.dom.ForStatement;
 import org.eclipse.jdt.core.dom.ASTVisitor;
 import org.eclipse.jdt.core.dom.Annotation;
 import org.eclipse.jdt.core.dom.ArrayAccess;
+import org.eclipse.jdt.core.dom.ArrayCreation;
 import org.eclipse.jdt.core.dom.Assignment;
 import org.eclipse.jdt.core.dom.Block;
 import org.eclipse.jdt.core.dom.CastExpression;
@@ -30,6 +33,8 @@ import org.eclipse.jdt.core.dom.IBinding;
 import org.eclipse.jdt.core.dom.IMethodBinding;
 import org.eclipse.jdt.core.dom.ITypeBinding;
 import org.eclipse.jdt.core.dom.IVariableBinding;
+import org.eclipse.jdt.core.dom.InfixExpression;
+import org.eclipse.jdt.core.dom.LambdaExpression;
 import org.eclipse.jdt.core.dom.MethodDeclaration;
 import org.eclipse.jdt.core.dom.MethodInvocation;
 import org.eclipse.jdt.core.dom.Modifier;
@@ -61,6 +66,7 @@ import logicfl.logic.Argument;
 import logicfl.logic.Assign;
 import logicfl.logic.CondExpr;
 import logicfl.logic.Facts;
+import logicfl.logic.IndexFact;
 import logicfl.logic.MethodInvoc;
 import logicfl.logic.Param;
 import logicfl.logic.Predicate;
@@ -107,6 +113,10 @@ public class NodeVisitor extends ASTVisitor {
     private boolean addPredicate;
     private Map<IVariableBinding, VariableDeclarationFragment> notInitialized;
     private Map<Probe, VariableDeclarationFragment> nonInitMap;
+    /** Assignments and increments in a statement. */
+    private final Map<ASTNode, List<Expression>> updateMap = new HashMap<>();
+    /** Whether an expression checked for the order of evaluation has a probe. */
+    private final Map<ASTNode, Boolean> probedMap = new HashMap<>();
 
     public NodeVisitor(String className, String classId, CompilationUnit cu) {
         this(className, classId, cu, null, new Facts(className, classId));
@@ -184,6 +194,7 @@ public class NodeVisitor extends ASTVisitor {
 
     @Override
     public void postVisit(ASTNode node) {
+        addImplicitRef(node);
         if(!stack.isEmpty() && node.equals(stack.peek().getTarget())) {
             Probe p = stack.pop();
             //Add root probes to the list.
@@ -203,7 +214,7 @@ public class NodeVisitor extends ASTVisitor {
             addToCodeMap(stmt);
         } else if(isCovered && node instanceof Expression e) {
             ASTNode loc = getProbeLocation(e);
-            if(loc != null &&  checkValidExpression(e)) {
+            if(loc != null && checkValidExpression(e) && keepsOrder(e)) {
                 if(isProbingPossible(e, loc)) {
                     if(e instanceof Name n) {
                         addProbeForVariables(n, loc);
@@ -226,8 +237,50 @@ public class NodeVisitor extends ASTVisitor {
         int startLine = CodeUtils.getStartLine(node, cu);
         int endLine = CodeUtils.getEndLine(node, cu);
         if(coverage != null && !coverage.isCovered(className, startLine, endLine))
-            return false;
+            return node instanceof Expression && decidesCoveredOperand(node);
         return true;
+    }
+
+    /**
+     * The line of a condition can be missing in the coverage, because class files do not have the lines of all
+     * operands (e.g., a == null || in an argument on a line of its own). If an operand after it is covered,
+     * then the condition was evaluated: treat it as covered.
+     */
+    private boolean decidesCoveredOperand(ASTNode node) {
+        //The operator of && or || in which the node is not the first operand.
+        InfixExpression.Operator chained = null;
+        for(ASTNode curr = node; curr.getParent() instanceof Expression parent
+            && !(parent instanceof LambdaExpression); curr = parent) {
+            //(a && b) && c: b was evaluated if c is covered, but it is unknown in (a && b) || c.
+            if(chained != null && !(parent instanceof InfixExpression outer && outer.getOperator().equals(chained)))
+                return false;
+            if(parent instanceof ConditionalExpression cond) {
+                if(curr != cond.getExpression())
+                    return false;
+                if(isLineCovered(cond.getThenExpression()) || isLineCovered(cond.getElseExpression()))
+                    return true;
+            } else if(parent instanceof InfixExpression infix
+                && (infix.getOperator().equals(InfixExpression.Operator.CONDITIONAL_AND)
+                    || infix.getOperator().equals(InfixExpression.Operator.CONDITIONAL_OR))) {
+                boolean isAfter = curr == infix.getLeftOperand();
+                if(isAfter && isLineCovered(infix.getRightOperand()))
+                    return true;
+                isAfter |= curr == infix.getRightOperand();
+                for(Object operand : infix.extendedOperands()) {
+                    if(isAfter && isLineCovered((ASTNode)operand))
+                        return true;
+                    isAfter |= curr == operand;
+                }
+                //Only the first operand is always evaluated with the whole expression.
+                if(curr != infix.getLeftOperand())
+                    chained = infix.getOperator();
+            }
+        }
+        return false;
+    }
+
+    private boolean isLineCovered(ASTNode node) {
+        return coverage.isCovered(className, CodeUtils.getStartLine(node, cu), CodeUtils.getEndLine(node, cu));
     }
 
     private boolean isProbingPossible(Expression e, ASTNode loc) {
@@ -268,18 +321,24 @@ public class NodeVisitor extends ASTVisitor {
             case ASTNode.ARRAY_CREATION:
             case ASTNode.ARRAY_INITIALIZER:
             case ASTNode.CASE_DEFAULT_EXPRESSION:
-            case ASTNode.CAST_EXPRESSION:
             case ASTNode.CLASS_INSTANCE_CREATION:
             case ASTNode.CREATION_REFERENCE:
             case ASTNode.EXPRESSION_METHOD_REFERENCE:
             case ASTNode.METHOD_REF:
-            case ASTNode.POSTFIX_EXPRESSION:
             case ASTNode.SUPER_METHOD_REFERENCE:
             case ASTNode.TYPE_LITERAL:
             case ASTNode.TYPE_METHOD_REFERENCE:            
             case ASTNode.VARIABLE_DECLARATION_EXPRESSION:
                 return false;
         }
+
+        if(node instanceof CastExpression cast && !isObservable(cast))
+            return false;
+        if(isIncrement(node))
+            return isValueUsed(node);
+        //The operand is a variable to update, not a value: a[i]++ is not the same as int e = a[i]; e++;
+        if(isIncrement(node.getParent()))
+            return false;
 
         StructuralPropertyDescriptor desc = node.getLocationInParent();
         return !(
@@ -291,14 +350,219 @@ public class NodeVisitor extends ASTVisitor {
             (node instanceof SuperFieldAccess
                 && SuperFieldAccess.NAME_PROPERTY.equals(desc)) ||
             ((node instanceof MethodInvocation || node instanceof SuperMethodInvocation)
-                && node.getParent() instanceof ExpressionStatement) ||
-            (node instanceof PrefixExpression prefix
-                && (prefix.getOperator().equals(PrefixExpression.Operator.INCREMENT)
-                    || prefix.getOperator().equals(PrefixExpression.Operator.DECREMENT))) ||
-            (node instanceof PostfixExpression postfix
-                && (postfix.getOperator().equals(PostfixExpression.Operator.INCREMENT)
-                    || postfix.getOperator().equals(PostfixExpression.Operator.DECREMENT)))
+                && !isResultUsed((Expression)node))
         );
+    }
+
+    /**
+     * Whether a cast can be replaced with a variable. The value of a constant is known without a probe, and a variable
+     * is not a constant: byte b = (char)5; needs one. A variable cannot have an intersection type, e.g., (A & B)x.
+     */
+    private static boolean isObservable(CastExpression cast) {
+        return cast.resolveConstantExpressionValue() == null && !cast.getType().isIntersectionType();
+    }
+
+    /** Whether a call is a part of an expression or a statement which uses its result. */
+    private static boolean isResultUsed(Expression call) {
+        StructuralPropertyDescriptor desc = call.getLocationInParent();
+        return !(call.getParent() instanceof ExpressionStatement
+            || ForStatement.UPDATERS_PROPERTY.equals(desc) || ForStatement.INITIALIZERS_PROPERTY.equals(desc)
+            || (call.getParent() instanceof LambdaExpression lambda && CodeUtils.isVoid(lambda)));
+    }
+
+    private static boolean isIncrement(ASTNode node) {
+        return node instanceof PostfixExpression
+            || (node instanceof PrefixExpression prefix
+                && (prefix.getOperator().equals(PrefixExpression.Operator.INCREMENT)
+                    || prefix.getOperator().equals(PrefixExpression.Operator.DECREMENT)));
+    }
+
+    /** Whether i++ (or i--, ++i, --i) is a part of an expression or a statement which uses its value. */
+    private static boolean isValueUsed(ASTNode increment) {
+        StructuralPropertyDescriptor desc = increment.getLocationInParent();
+        return !(increment.getParent() instanceof ExpressionStatement || increment.getParent() instanceof LambdaExpression
+            || ForStatement.UPDATERS_PROPERTY.equals(desc) || ForStatement.INITIALIZERS_PROPERTY.equals(desc));
+    }
+
+    /**
+     * A probe evaluates its target before the statement: int e = i++; a[e] = ... instead of a[i++] = ...
+     * The probes are in the order of evaluation, but the parts without a probe are evaluated after all of them.
+     * If one of them updates a variable (an assignment or i++) and the other one uses it, the order has to be kept.
+     */
+    private boolean keepsOrder(Expression node) {
+        List<Expression> updates = updateMap.computeIfAbsent(getEvaluationRoot(node), NodeVisitor::findUpdates);
+        if(updates.isEmpty())
+            return true;
+        if(isAfterUpdate(node, updates))
+            return false;
+        for(Expression update : updates) {
+            if(update.getStartPosition() >= node.getStartPosition() && getEnd(update) <= getEnd(node)
+                && !isUpdatePossible(node, update))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Whether an update in the node can be evaluated before the statement. The expressions evaluated before the node
+     * need a probe, if they use the variable: in i += i++, the first i would be the updated one.
+     */
+    private boolean isUpdatePossible(Expression node, Expression update) {
+        IVariableBinding variable = getVariable(getUpdated(update));
+        boolean isLocal = variable != null && !variable.isField();
+
+        ASTNode root = getEvaluationRoot(node);
+        for(ASTNode curr = node; curr != root; curr = curr.getParent()) {
+            if(!isLocal && curr.getParent() instanceof Assignment assign
+                && assign.getOperator() != Assignment.Operator.ASSIGN)
+                return false;
+        }
+
+        boolean[] isPossible = {true};
+        root.accept(new ASTVisitor() {
+            @Override
+            public boolean preVisit2(ASTNode prev) {
+                if(!isPossible[0] || prev.getStartPosition() >= node.getStartPosition()
+                    || (prev instanceof Statement && !contains(prev)))
+                    return false;
+                if(contains(prev))
+                    return true;
+                if(!isLocal && (prev instanceof ClassInstanceCreation || prev instanceof Assignment
+                    || (prev instanceof Expression && !isCovered(prev))))
+                    isPossible[0] = false;
+                else if(prev instanceof SimpleName name && variable != null && isSameVariable(name.resolveBinding(), variable))
+                    isPossible[0] = isEvaluatedBefore(name, node);
+                return isPossible[0];
+            }
+
+            private boolean contains(ASTNode prev) {
+                return getEnd(prev) >= getEnd(node);
+            }
+        });
+        return isPossible[0];
+    }
+
+    /** Whether the variable before the node is read by a probe, or it is not read. */
+    private boolean isEvaluatedBefore(SimpleName name, Expression node) {
+        Expression access = name;
+        while(FieldAccess.NAME_PROPERTY.equals(access.getLocationInParent())
+            || QualifiedName.NAME_PROPERTY.equals(access.getLocationInParent()))
+            access = (Expression)access.getParent();
+        ASTNode parent = access.getParent();
+        if(isIncrement(parent))
+            return isInProbe(parent, node);
+        if(VariableDeclarationFragment.NAME_PROPERTY.equals(access.getLocationInParent()))
+            return true;
+        if(parent instanceof Assignment assign && access == assign.getLeftHandSide()) {
+            //i = i++: the variable is assigned after the probe.
+            return getEnd(assign) >= getEnd(node) ? assign.getOperator() == Assignment.Operator.ASSIGN
+                : isInProbe(assign, node);
+        }
+        return isInProbe(access, node);
+    }
+
+    /** Whether the expression before the node, or an expression with it and without the node, is probed. */
+    private boolean isInProbe(ASTNode prev, Expression node) {
+        for(ASTNode curr = prev; curr instanceof Expression e && getEnd(curr) <= node.getStartPosition(); curr = curr.getParent()) {
+            if(isProbed(e))
+                return true;
+        }
+        return false;
+    }
+
+    private boolean isProbed(Expression node) {
+        //Only the nodes before this one are checked by keepsOrder, so that it always ends.
+        Boolean isProbed = probedMap.get(node);
+        if(isProbed == null) {
+            isProbed = isCovered(node) && checkValidExpression(node) && keepsOrder(node)
+                && !(node instanceof Name name && !isValidVariableLocation(name));
+            probedMap.put(node, isProbed);
+        }
+        return isProbed;
+    }
+
+    /**
+     * Whether the node uses a variable updated before it in the same statement by an expression without a probe
+     * (an assignment, or i++ which cannot be probed). A probe of the node would read the variable before the update.
+     * It is possible, if the update is a part of another probe: the probes are in the order of evaluation.
+     */
+    private boolean isAfterUpdate(Expression node, List<Expression> updates) {
+        for(Expression update : updates) {
+            if(getEnd(update) > node.getStartPosition() || !usesUpdated(node, update))
+                continue;
+            //The initializers, condition and updaters of a for statement are evaluated separately.
+            ASTNode top = update;
+            while(getEnd(top.getParent()) <= node.getStartPosition())
+                top = top.getParent();
+            if(!(top.getParent() instanceof ForStatement) && !isInProbe(update, node))
+                return true;
+        }
+        return false;
+    }
+
+    /** The expressions which update a variable in the statement (or the body of a lambda expression). */
+    private static List<Expression> findUpdates(ASTNode root) {
+        List<Expression> updates = new ArrayList<>();
+        root.accept(new ASTVisitor() {
+            @Override
+            public boolean preVisit2(ASTNode node) {
+                if(node != root && (node instanceof Statement || node instanceof BodyDeclaration
+                    || node instanceof LambdaExpression))
+                    return false;
+                if(isIncrement(node) || node instanceof Assignment)
+                    updates.add((Expression)node);
+                return true;
+            }
+        });
+        return updates;
+    }
+
+    private static Expression getUpdated(Expression update) {
+        Expression target = update instanceof Assignment assign ? assign.getLeftHandSide()
+            : update instanceof PostfixExpression postfix ? postfix.getOperand() : ((PrefixExpression)update).getOperand();
+        while(target instanceof ParenthesizedExpression parenthesized)
+            target = parenthesized.getExpression();
+        return target;
+    }
+
+    private static boolean usesUpdated(Expression node, Expression update) {
+        IVariableBinding variable = getVariable(getUpdated(update));
+        boolean isLocal = variable != null && !variable.isField();
+        boolean[] isUsed = {false};
+        node.accept(new ASTVisitor() {
+            @Override
+            public boolean preVisit2(ASTNode n) {
+                isUsed[0] |= (n instanceof SimpleName name && variable != null && isSameVariable(name.resolveBinding(), variable))
+                    || (!isLocal && (n instanceof MethodInvocation || n instanceof SuperMethodInvocation))
+                    || (variable == null && n instanceof ArrayAccess);
+                return !isUsed[0];
+            }
+        });
+        return isUsed[0];
+    }
+
+    /** The statement of an expression, or the body, if it is in a lambda expression with an expression body. */
+    private static ASTNode getEvaluationRoot(ASTNode node) {
+        while(node.getParent() != null && !(node instanceof Statement) && !(node instanceof BodyDeclaration)
+            && !(node.getParent() instanceof LambdaExpression))
+            node = node.getParent();
+        return node;
+    }
+
+    private static int getEnd(ASTNode node) {
+        return node.getStartPosition() + node.getLength();
+    }
+
+    private static IVariableBinding getVariable(Expression operand) {
+        IBinding binding = operand instanceof Name name ? name.resolveBinding()
+            : operand instanceof FieldAccess access ? access.resolveFieldBinding()
+            : operand instanceof SuperFieldAccess superAccess ? superAccess.resolveFieldBinding() : null;
+        return binding instanceof IVariableBinding variable ? variable : null;
+    }
+
+    private static boolean isSameVariable(IBinding binding, IVariableBinding variable) {
+        return binding instanceof IVariableBinding other
+            && other.getVariableDeclaration().isEqualTo(variable.getVariableDeclaration());
     }
 
     @Override
@@ -330,6 +594,133 @@ public class NodeVisitor extends ASTVisitor {
             predicates.add(ref);
         }
         return super.visit(node);
+    }
+
+    /*
+     * Index-related facts are added in endVisit(), after all sub-expressions are visited,
+     * so that collecting them never changes ids of existing code entities.
+     */
+    @Override
+    public void endVisit(ArrayAccess node) {
+        if(addIndexFact(node)) {
+            Expr access = getExistingExpr(node);
+            Expr array = getExistingExpr(node.getArray());
+            Expr index = getExistingExpr(node.getIndex());
+            if(access != null && array != null && index != null)
+                predicates.add(IndexFact.arrayAccess(access.getId(), array.getId(), index.getId(), getLine(node)));
+        }
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void endVisit(ArrayCreation node) {
+        if(addIndexFact(node)) {
+            Expr creation = getExistingExpr(node);
+            if(creation == null)
+                return;
+            for(Expression dim : (List<Expression>)node.dimensions()) {
+                Expr dimExpr = getExistingExpr(dim);
+                if(dimExpr != null)
+                    predicates.add(IndexFact.arrayCreation(creation.getId(), dimExpr.getId(), getLine(node)));
+            }
+        }
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void endVisit(InfixExpression node) {
+        if(addIndexFact(node)) {
+            Expr expr = getExistingExpr(node);
+            Expr left = getExistingExpr(node.getLeftOperand());
+            Expr right = getExistingExpr(node.getRightOperand());
+            if(expr == null || left == null || right == null)
+                return;
+            predicates.add(IndexFact.binop(expr.getId(), node.getOperator().toString(),
+                left.getId(), right.getId(), getLine(node)));
+            List<Expr> operands = new ArrayList<>(List.of(left, right));
+            for(Expression ext : (List<Expression>)node.extendedOperands()) {
+                Expr e = getExistingExpr(ext);
+                if(e == null)
+                    return;
+                operands.add(e);
+            }
+            for(int i=0; i<operands.size(); i++)
+                predicates.add(IndexFact.operand(expr.getId(), i+1, operands.get(i).getId()));
+        }
+    }
+
+    @Override
+    public void endVisit(PrefixExpression node) {
+        if(addIndexFact(node)) {
+            Expr expr = getExistingExpr(node);
+            Expr operand = getExistingExpr(node.getOperand());
+            if(expr != null && operand != null)
+                predicates.add(IndexFact.unary(expr.getId(), node.getOperator().toString(),
+                    operand.getId(), getLine(node)));
+        }
+    }
+
+    /**
+     * ref/3 for dereferences that have no receiver in the code: unboxing (int i = getInteger()) and a switch on an
+     * enum, String or boxed value. A null there throws an NPE as for a method call on it. The accessing entity is the
+     * enclosing statement (unboxing) or the switch. Uses the entities created by preVisit only, so ids do not change.
+     */
+    private void addImplicitRef(ASTNode node) {
+        if(!addIndexFact(node))
+            return;
+        Expression deref = null;
+        ASTNode access = null;
+        if(node instanceof Expression e && !(e instanceof org.eclipse.jdt.core.dom.ParenthesizedExpression)
+            && !isNamePart(e) && e.resolveUnboxing()) {
+            deref = e;
+            access = CodeUtils.getEnclosingStatement(e);
+        } else if(node instanceof org.eclipse.jdt.core.dom.SwitchStatement ss) {
+            deref = ss.getExpression();
+            access = ss;
+        } else if(node instanceof org.eclipse.jdt.core.dom.SwitchExpression se) {
+            deref = se.getExpression();
+            access = se;
+        }
+        if(deref == null || access == null)
+            return;
+        ITypeBinding tb = deref.resolveTypeBinding();
+        if(tb == null || tb.isPrimitive())
+            return;
+        while(deref instanceof org.eclipse.jdt.core.dom.ParenthesizedExpression pe)
+            deref = pe.getExpression();
+        Expr refExpr = getExistingExpr(deref);
+        CodeEntity accEntity = access instanceof Statement st ? stmtMap.get(st) : exprMap.get(access);
+        if(refExpr != null && accEntity != null)
+            predicates.add(new Ref(refExpr.getId(), accEntity.getId(), getLine(deref)));
+    }
+
+    /** The name of a method call or the last part of a qualified name/field access: not an expression of its own. */
+    private static boolean isNamePart(Expression e) {
+        org.eclipse.jdt.core.dom.StructuralPropertyDescriptor loc = e.getLocationInParent();
+        return loc == org.eclipse.jdt.core.dom.MethodInvocation.NAME_PROPERTY
+            || loc == org.eclipse.jdt.core.dom.SuperMethodInvocation.NAME_PROPERTY
+            || loc == org.eclipse.jdt.core.dom.QualifiedName.NAME_PROPERTY
+            || loc == org.eclipse.jdt.core.dom.FieldAccess.NAME_PROPERTY
+            || loc == org.eclipse.jdt.core.dom.SuperFieldAccess.NAME_PROPERTY;
+    }
+
+    private boolean addIndexFact(ASTNode node) {
+        return !coveredOnly || isCovered(node);
+    }
+
+    /**
+     * Returns the code entity already created for the node, without creating a new one.
+     */
+    private Expr getExistingExpr(ASTNode node) {
+        if(node == null)
+            return null;
+        if(node instanceof FieldAccess fa && fa.getExpression() instanceof ThisExpression)
+            return nameMap.get(fa.getName());
+        if(node instanceof Name)
+            return nameMap.get(node);
+        if(CodeUtils.isLiteral(node))
+            return literalMap.get(node);
+        return exprMap.get(node);
     }
 
     @Override
@@ -437,7 +828,9 @@ public class NodeVisitor extends ASTVisitor {
     public boolean visit(ThrowStatement node) {
         if(addPredicate) {
             ITypeBinding exceptionBinding = node.getExpression().resolveTypeBinding();
-            predicates.add(getThrowPredicate(currMethod, exceptionBinding, getLine(node)));
+            //The type cannot be resolved without the class path (e.g., an exception of a library).
+            if(exceptionBinding != null)
+                predicates.add(getThrowPredicate(currMethod, exceptionBinding, getLine(node)));
         }
         return super.visit(node);
     }
@@ -485,7 +878,7 @@ public class NodeVisitor extends ASTVisitor {
     public boolean visit(MethodInvocation node) {
         if(addPredicate) {
             Expr methodInvoc = addToExprMap(node);
-            processInvocations(methodInvoc, getLine(node), node.resolveMethodBinding(), node.arguments());
+            processInvocations(methodInvoc, getLine(node), node.resolveMethodBinding(), node.arguments(), node.getName());
 
             //For expr.method(args), add probe to expr.
             Expression e = node.getExpression();
@@ -555,7 +948,12 @@ public class NodeVisitor extends ASTVisitor {
     }
 
     private void processInvocations(CodeEntity ce, Line line, IMethodBinding binding, List<Expression> arguments) {
-        NameRef method = getNameRef(binding);
+        processInvocations(ce, line, binding, arguments, null);
+    }
+
+    private void processInvocations(CodeEntity ce, Line line, IMethodBinding binding, List<Expression> arguments, SimpleName methodName) {
+        NameRef method = binding == null && methodName != null ?
+            getUnresolvedMethodRef(methodName) : getNameRef(binding);
         MethodInvoc invoc = new MethodInvoc(ce.getId(), method.getId(), line);
         predicates.add(invoc);
 
@@ -812,6 +1210,8 @@ public class NodeVisitor extends ASTVisitor {
                 Map<String, NameRef> map = nameRefMap.get(NameRef.K_QUALIFIED);
                 nameRef = new NameRef(map.size()+1, NameRef.K_QUALIFIED, qName.toString(), key);
                 map.putIfAbsent(key, nameRef);
+            } else if(binding == null && isInvokedMethodName(name)) {
+                nameRef = getUnresolvedMethodRef(name);
             } else {
                 nameRef = getNameRef(binding);
             }
@@ -829,6 +1229,23 @@ public class NodeVisitor extends ASTVisitor {
             nameMap.put(name, codeName);
         }
         return nameMap.get(name);
+    }
+
+    private boolean isInvokedMethodName(Name name) {
+        return name.getParent() instanceof MethodInvocation
+            && MethodInvocation.NAME_PROPERTY.equals(name.getLocationInParent());
+    }
+
+    /**
+     * A method whose binding cannot be resolved (e.g., a receiver type from a library not in the class path)
+     * is identified by its name and the number of arguments.
+     */
+    private NameRef getUnresolvedMethodRef(Name name) {
+        MethodInvocation mi = (MethodInvocation)name.getParent();
+        String key = "unresolved" + NameRef.KEY_DELIM + name.toString() + NameRef.KEY_DELIM + mi.arguments().size();
+        Map<String, NameRef> map = nameRefMap.get(IBinding.METHOD);
+        map.putIfAbsent(key, new NameRef(map.size()+1, NameRef.K_METHOD, name.toString(), key));
+        return map.get(key);
     }
 
     private NameRef getNameRef(IBinding binding) {

@@ -1,0 +1,9 @@
+{
+    "passed.classes": [],
+    "failed.classes": ["sample.precond.PrecondExamplesTest"],
+    "failed.tests": [{
+        "class": "sample.precond.PrecondExamplesTest",
+        "name": "testUnitName",
+        "message": ""
+    }]
+}

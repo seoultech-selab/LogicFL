@@ -2,6 +2,7 @@ package logicfl.analyzer;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +19,9 @@ import logicfl.utils.JSONUtils;
 import logicfl.utils.Timer;
 
 public class FaultLocalizer {
+    /** Files consulted in this JVM. The Prolog engine is shared, so they are unloaded before the next run. */
+    private static final List<String> consultedFiles = new ArrayList<>();
+
     private Configuration config;
     private List<StackTrace> candidates;
 
@@ -61,19 +65,40 @@ public class FaultLocalizer {
         System.out.println("Rules: " + config.rulesPath);
         System.out.println("Facts: " + config.flFactsPath);
         System.out.println("Code Facts: " + config.codeFactsPath);
-        Query main = new Query("consult",
-            Term.termArrayToList(
-                new Term[]{
-                    new Atom(config.flFactsPath.toString()),
-                    new Atom(config.codeFactsPath.toString()),
-                    new Atom(config.rulesPath.toString())
-                }));
+        unloadConsultedFiles();
+        List<String> files = new ArrayList<>(List.of(config.flFactsPath.toString(), config.codeFactsPath.toString()));
+        //The values observed by the dynamic analyzer are the only difference between the two settings.
+        boolean dynamicFacts = config.useDynamicFacts && Files.exists(config.dynamicFactsPath);
+        if(dynamicFacts)
+            files.add(config.dynamicFactsPath.toString());
+        System.out.println("Dynamic Facts: " + (dynamicFacts ? config.dynamicFactsPath : "not used"));
+        files.add(config.rulesPath.toString());
+        //unload_file/1 does not find a file consulted with a path like dir/./logic-fl.pl.
+        files.replaceAll(path -> Path.of(path).normalize().toString());
+        Term[] fileTerms = files.stream().map(Atom::new).toArray(Term[]::new);
+        Query main = new Query("consult", Term.termArrayToList(fileTerms));
         System.out.println("consult "+(main.hasSolution() ? "Succeeded" : "Failed"));
+        consultedFiles.addAll(files);
 
         StringBuffer sb = new StringBuffer("Fault Localization Results");
         StringBuffer sb2 = new StringBuffer();
-        //find_npe_cause(Expr, Line, Cause, Loc)
+        //find_npe_cause/4, find_oob_cause/4, find_precond_cause/4 or find_cast_cause/4
         String textQuery = "find_npe_cause(Expr, Line, Cause, Loc)";
+        String faultLabel = "NPE";
+        String exprLabel = "Null Expression";
+        if(config.isOOB()) {
+            textQuery = "find_oob_cause(Expr, Line, Cause, Loc)";
+            faultLabel = "Index Error";
+            exprLabel = "Bad Index/Size Expression";
+        } else if(config.isPrecond()) {
+            textQuery = "find_precond_cause(Expr, Line, Cause, Loc)";
+            faultLabel = "Rejected Argument/State";
+            exprLabel = "Failure Point";
+        } else if(config.isCast()) {
+            textQuery = "find_cast_cause(Expr, Line, Cause, Loc)";
+            faultLabel = "Type Error";
+            exprLabel = "Cast/Store";
+        }
         Query q = new Query(Term.textToTerm(textQuery));
         Map<String, Term>[] solutions = q.allSolutions();
         for(Map<String, Term> sol : solutions) {
@@ -83,10 +108,10 @@ public class FaultLocalizer {
             String loc = sol.get("Loc").toString();
             String exprCode = getCode(expr);
                 String causeCode = getCode(cause);
-                System.out.printf("NPE at %s / Null Expression %s[%s]\n\tcan be caused by \n%s[%s] at %s.\n\n",
-                    line, expr, exprCode, cause, causeCode, loc);
+                System.out.printf("%s at %s / %s %s[%s]\n\tcan be caused by \n%s[%s] at %s.\n\n",
+                    faultLabel, line, exprLabel, expr, exprCode, cause, causeCode, loc);
                 sb.append("\n");
-                sb.append(String.join("", "NPE at ", line, " / Null Expression - ", expr, "[", exprCode, "]"));
+                sb.append(String.join("", faultLabel, " at ", line, " / ", exprLabel, " - ", expr, "[", exprCode, "]"));
                 sb.append("\n\t can be caused by \n");
                 sb.append(String.join("", cause, "[", causeCode, "] - ", loc, ".\n"));
                 Line faultyLine = new Line(loc);
@@ -100,7 +125,7 @@ public class FaultLocalizer {
                     sb2.append("\n");
                 }
         }
-        System.out.println("Total " + solutions.length + " Identified Fault Locations for NPE.");
+        System.out.println("Total " + solutions.length + " Identified Fault Locations for " + faultLabel + ".");
 
         try {
             Files.writeString(config.rootCausePath, sb.toString());
@@ -113,6 +138,17 @@ public class FaultLocalizer {
         timer.setEnd();
         JSONUtils.exportExecutionTime(timer, config.execTimePath);
         System.out.println("Exec. Time - " + timer.getExecTimeStr());
+    }
+
+    /**
+     * Unload files consulted by previous runs in the same JVM,
+     * so that facts of different bugs are not mixed in one knowledge base.
+     */
+    private static void unloadConsultedFiles() {
+        for(String file : consultedFiles) {
+            new Query("unload_file", new Term[]{new Atom(file)}).hasSolution();
+        }
+        consultedFiles.clear();
     }
 
     private String getCode(String expr) {

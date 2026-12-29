@@ -24,10 +24,19 @@ public class Configuration {
 
     public static final String MONITOR_TRACE = "trace";
     public static final String MONITOR_COVERAGE = "coverage";
-    public static final String MONITOR_NULL_ONLY = "null_only";
-    public static final String MONITOR_NULL_BOOLEAN = "null_boolean";
+    /** Read values once, when the analyzed exception is thrown. */
+    public static final String MONITOR_EXCEPTION = "exception";
+    /** Read values whenever a target line (monitor.target) is reached. */
+    public static final String MONITOR_LINE = "line";
     public static final String MONITOR_ALL_VISIBLE = "all_visible";
     public static final String MONITOR_TARGET_ONLY = "target_only";
+    /** Fault kinds - which failures are analyzed. */
+    public static final String FAULT_NPE = "npe";
+    public static final String FAULT_OOB = "oob";
+    /** Explicitly thrown standard exceptions rejecting an argument or a state (e.g., IllegalArgumentException). */
+    public static final String FAULT_PRECOND = "precond";
+    /** Type errors of objects: ClassCastException and ArrayStoreException. */
+    public static final String FAULT_CAST = "cast";
 
     public CoverageInfo coverage;
     public String baseDir;
@@ -45,18 +54,32 @@ public class Configuration {
     public Path npeInfoPath;
     public Path flFactsPath;
     public Path codeFactsPath;
+    /** Facts observed by the dynamic analyzer, apart from the static facts so that a localization can leave them out. */
+    public Path dynamicFactsPath;
     public Path rulesPath;
     public boolean printDebugInfo;
     public TestInfo testsInfo;
     public Path rootCausePath;
     public Path lineInfoPath;
     public String monitorTarget;
-    public String monitorValues;
+    public String monitorPoint;
     public String monitorMethod;
     public boolean coveredOnly;
     public Path faultyLinesPath;
     public Path monitorTargetPath;
     public Path execTimePath;
+    public String faultKind;
+    /** Whether the static analyzer injects and compiles probes for the dynamic analyzer. */
+    public boolean injectProbes;
+    /** Whether the fault localizer uses the facts of the dynamic analyzer in addition to the static facts. */
+    public boolean useDynamicFacts;
+    public boolean dependenceFacts;
+    //Also analyze the classes declaring methods and fields referenced in the methods of stack traces (one step).
+    public boolean scopeCallees;
+    //With covered.only, count all lines of the methods on the failure trace as covered (coverage.trace.methods).
+    public boolean coverTraceMethods;
+    //With covered.only, count the statements dominating each trace line in its method as covered (coverage.trace.dominators).
+    public boolean coverTraceDominators;
 
     public Configuration(String filePath) {
         loadConfig(filePath);
@@ -76,6 +99,7 @@ public class Configuration {
                         .map(p -> baseDir + File.separator + p)
                         .toArray(String[]::new)
                     : new String[]{};
+            CodeUtils.setSourcePaths(srcPath);
             classPathStr = prop.getProperty(K_CLASS_PATH, "");
             setClassPath(classPathStr);
 
@@ -95,6 +119,7 @@ public class Configuration {
             npeInfoPath = getOutputFilePath(prop.getProperty("npe.info.path", "npe.traces.json"));
             flFactsPath = getOutputFilePath(prop.getProperty("facts.pl", "logic-fl.pl"));
             codeFactsPath = getOutputFilePath(prop.getProperty("code.facts.pl", "code-facts.pl"));
+            dynamicFactsPath = getOutputFilePath(prop.getProperty("dynamic.facts.pl", "dynamic-facts.pl"));
             rootCausePath = getOutputFilePath(prop.getProperty("root.cause", "root_cause.txt"));
             faultyLinesPath = getOutputFilePath(prop.getProperty("fault.loc", "fault_locs.txt"));
             lineInfoPath = getOutputFilePath(prop.getProperty("line.info", "line.info.json"));
@@ -104,9 +129,16 @@ public class Configuration {
             //Options
             printDebugInfo = Boolean.parseBoolean(prop.getProperty("print.debug.info", "false"));
             monitorTarget = prop.getProperty("monitor.target", MONITOR_TRACE);
-            monitorValues = prop.getProperty("monitor.value", MONITOR_NULL_ONLY);
+            monitorPoint = prop.getProperty("monitor.point", MONITOR_EXCEPTION).trim().toLowerCase();
             monitorMethod = prop.getProperty("monitor.method", MONITOR_ALL_VISIBLE);
             coveredOnly = Boolean.parseBoolean(prop.getProperty("covered.only", "true"));
+            faultKind = prop.getProperty("fault.kind", FAULT_NPE).trim().toLowerCase();
+            injectProbes = Boolean.parseBoolean(prop.getProperty("inject.probes", "true"));
+            useDynamicFacts = Boolean.parseBoolean(prop.getProperty("use.dynamic.facts", "true"));
+            dependenceFacts = Boolean.parseBoolean(prop.getProperty("dependence.facts", "true"));
+            scopeCallees = Boolean.parseBoolean(prop.getProperty("scope.callees", "false"));
+            coverTraceMethods = Boolean.parseBoolean(prop.getProperty("coverage.trace.methods", "false"));
+            coverTraceDominators = Boolean.parseBoolean(prop.getProperty("coverage.trace.dominators", "false"));
         }catch(IOException e) {
             System.out.println("Error while loading coverage information.");
             e.printStackTrace();
@@ -179,13 +211,8 @@ public class Configuration {
         return this.monitorTarget.equals(MONITOR_COVERAGE);
     }
 
-    public boolean monitorNull() {
-        return this.monitorValues.equals(MONITOR_NULL_ONLY)
-            || this.monitorValues.equals(MONITOR_NULL_BOOLEAN);
-    }
-
-    public boolean monitorBoolean() {
-        return this.monitorValues.equals(MONITOR_NULL_BOOLEAN);
+    public boolean monitorException() {
+        return !this.monitorPoint.equals(MONITOR_LINE);
     }
 
     public void loadTestsInfo() {
@@ -196,5 +223,55 @@ public class Configuration {
             e.printStackTrace();
             System.exit(1);
         }
+    }
+
+    public boolean isOOB() {
+        return FAULT_OOB.equals(faultKind);
+    }
+
+    public boolean isPrecond() {
+        return FAULT_PRECOND.equals(faultKind);
+    }
+
+    public boolean isCast() {
+        return FAULT_CAST.equals(faultKind);
+    }
+
+    /**
+     * Simple names of the exceptions analyzed with fault.kind=cast: an object of a wrong runtime type
+     * is cast (ClassCastException) or stored in an array (ArrayStoreException).
+     */
+    public static final java.util.Set<String> CAST_EXCEPTIONS = java.util.Set.of(
+        "ClassCastException", "ArrayStoreException");
+
+    /**
+     * Simple names of the standard exceptions analyzed with fault.kind=precond.
+     * They are thrown when an argument or the state of an object is rejected by a check
+     * (in the code base or in a library), and include their subclasses in the JDK
+     * (e.g., NumberFormatException is an IllegalArgumentException).
+     */
+    public static final java.util.Set<String> PRECOND_EXCEPTIONS = java.util.Set.of(
+        "IllegalArgumentException", "NumberFormatException", "PatternSyntaxException",
+        "IllegalFormatException", "UnknownFormatConversionException", "DateTimeException",
+        "IllegalStateException", "UnsupportedOperationException", "ReadOnlyBufferException",
+        "NoSuchElementException", "InputMismatchException", "ConcurrentModificationException");
+
+    /** Whether a class is a target, i.e., whether its name starts with target.prefix or one of its prefixes. */
+    public boolean isTarget(String className) {
+        return isTarget(className, targetPackagePrefix);
+    }
+
+    /**
+     * Whether the name of a class starts with one of the prefixes, which are separated by commas.
+     * Every class is a target if there is no prefix.
+     */
+    public static boolean isTarget(String className, String prefixes) {
+        if(prefixes.isBlank())
+            return true;
+        for(String prefix : prefixes.split(",")) {
+            if(!prefix.isBlank() && className.startsWith(prefix.trim()))
+                return true;
+        }
+        return false;
     }
 }

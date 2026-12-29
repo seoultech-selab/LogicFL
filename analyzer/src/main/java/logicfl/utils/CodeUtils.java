@@ -8,9 +8,11 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,14 +34,17 @@ import org.eclipse.jdt.core.dom.CharacterLiteral;
 import org.eclipse.jdt.core.dom.ChildListPropertyDescriptor;
 import org.eclipse.jdt.core.dom.CompilationUnit;
 import org.eclipse.jdt.core.dom.IMethodBinding;
+import org.eclipse.jdt.core.dom.LambdaExpression;
+import org.eclipse.jdt.core.dom.Expression;
 import org.eclipse.jdt.core.dom.ITypeBinding;
 import org.eclipse.jdt.core.dom.IVariableBinding;
-import org.eclipse.jdt.core.dom.IntersectionType;
 import org.eclipse.jdt.core.dom.MethodDeclaration;
+import org.eclipse.jdt.core.dom.Modifier;
 import org.eclipse.jdt.core.dom.NullLiteral;
 import org.eclipse.jdt.core.dom.NumberLiteral;
 import org.eclipse.jdt.core.dom.ParameterizedType;
 import org.eclipse.jdt.core.dom.PrimitiveType;
+import org.eclipse.jdt.core.dom.QualifiedType;
 import org.eclipse.jdt.core.dom.Statement;
 import org.eclipse.jdt.core.dom.StringLiteral;
 import org.eclipse.jdt.core.dom.StructuralPropertyDescriptor;
@@ -65,13 +70,71 @@ public class CodeUtils {
         Map<String, String> options = JavaCore.getOptions();
         JavaCore.setComplianceOptions(JAVA_VERSION, options);
         parser.setCompilerOptions(options);
-        parser.setEnvironment(classPath, sourcePath, null, true);
+        parser.setEnvironment(parserClassPath(classPath), sourcePath, null, true);
         parser.setUnitName(unitName);
         parser.setResolveBindings(true);
+        //Recover bindings with missing types (e.g., libraries not in the class path).
+        parser.setBindingsRecovery(true);
         parser.setSource(source.toCharArray());
         CompilationUnit cu = (CompilationUnit) parser.createAST(null);
 
         return cu;
+    }
+
+    private static final Map<String, Boolean> splitJars = new java.util.concurrent.ConcurrentHashMap<>();
+    private static Set<String> systemPackages;
+
+    /**
+     * The class path for the JDT parser, without jars holding classes in packages of the JDK's system modules
+     * (e.g. xml-apis or stax-api with javax.xml.*, org.w3c.dom): such a split package leaves the types of the
+     * package unresolved for JDT (neither the JDK's nor the jar's), and probes then get wrong type names.
+     * The JDK provides those APIs; the compilation of the probed classes keeps the full class path.
+     */
+    public static String[] parserClassPath(String[] classPath) {
+        if(classPath == null)
+            return null;
+        List<String> res = new ArrayList<>();
+        for(String entry : classPath) {
+            if(entry != null && entry.endsWith(".jar") && splitsSystemPackage(entry))
+                continue;
+            res.add(entry);
+        }
+        return res.toArray(new String[0]);
+    }
+
+    private static synchronized Set<String> systemPackages() {
+        if(systemPackages == null) {
+            Set<String> pkgs = new java.util.HashSet<>();
+            for(java.lang.module.ModuleReference ref : java.lang.module.ModuleFinder.ofSystem().findAll())
+                pkgs.addAll(ref.descriptor().packages());
+            systemPackages = pkgs;
+        }
+        return systemPackages;
+    }
+
+    public static boolean splitsSystemPackage(String jarPath) {
+        return splitJars.computeIfAbsent(jarPath, path -> {
+            File file = new File(path);
+            if(!file.isFile())
+                return false;
+            Set<String> sys = systemPackages();
+            try(java.util.zip.ZipFile zip = new java.util.zip.ZipFile(file)) {
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+                while(entries.hasMoreElements()) {
+                    String name = entries.nextElement().getName();
+                    int i = name.lastIndexOf('/');
+                    if(name.endsWith(".class") && i > 0 && !name.startsWith("META-INF/")
+                        && sys.contains(name.substring(0, i).replace('/', '.'))) {
+                        System.out.println("Left out of the parser class path (classes in JDK package "
+                            + name.substring(0, i).replace('/', '.') + "): " + path);
+                        return true;
+                    }
+                }
+            } catch(IOException e) {
+                return false;
+            }
+            return false;
+        });
     }
 
     public static CompilationUnit getCompilationUnit(String source) {
@@ -230,9 +293,46 @@ public class CodeUtils {
         return simpleLower + "_" + index;
     }
 
+    // Source folders of the analyzed project, set by Configuration. With them a '$' that belongs to a top-level class
+    // name (Gson's $Gson$Types in $Gson$Types.java) is told apart from the separator of a nested class.
+    private static String[] sourcePaths = new String[0];
+    private static final java.util.Map<String, String> includingClassCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static void setSourcePaths(String[] paths) {
+        sourcePaths = paths == null ? new String[0] : paths;
+        includingClassCache.clear();
+    }
+
     public static String getIncludingClass(String className) {
-        int index = className.indexOf('$');
-        return index >= 0 ? className.substring(0, index) : className;
+        if(className.indexOf('$') < 0) return className;
+        return includingClassCache.computeIfAbsent(className, CodeUtils::findIncludingClass);
+    }
+
+    // The top-level class of a class from its source file name as the class file records it (JaCoCo, JDI): the name
+    // up to the source file's name when the class is that file's class or nested in it; else getIncludingClass.
+    public static String getIncludingClass(String className, String sourceFileName) {
+        if(sourceFileName != null && sourceFileName.endsWith(".java")) {
+            int dot = className.lastIndexOf('.');
+            String top = className.substring(0, dot + 1) + sourceFileName.substring(0, sourceFileName.length() - 5);
+            if(className.equals(top) || className.startsWith(top + "$")) return top;
+        }
+        return getIncludingClass(className);
+    }
+
+    // The longest prefix of the name ending before a '$' (or the whole name) whose source file exists in the source
+    // folders; else, as before, the name up to its first '$'.
+    private static String findIncludingClass(String className) {
+        int start = className.lastIndexOf('.') + 1;
+        int end = className.length();
+        while(end > start) {
+            String top = className.substring(0, end);
+            String file = top.replace('.', java.io.File.separatorChar) + ".java";
+            for(String root : sourcePaths) {
+                if(java.nio.file.Files.isRegularFile(java.nio.file.Paths.get(root, file))) return top;
+            }
+            end = className.lastIndexOf('$', end - 1);
+        }
+        return className.substring(0, className.indexOf('$'));
     }
 
     public static Statement getEnclosingStatement(ASTNode node) {
@@ -256,6 +356,16 @@ public class CodeUtils {
 
     @SuppressWarnings("unchecked")
     public static Type getTypeNode(AST ast, ITypeBinding binding, String packageName, Set<String> importedClasses, Set<String> missingClasses) {
+        return getTypeNode(ast, binding, packageName, importedClasses, missingClasses, null);
+    }
+
+    /**
+     * boundTypes: qualified names of the types that the compilation unit refers to by simple name (declared,
+     * same-package and imported types). A type with the same simple name as one of them is not imported (the import
+     * would clash or change what the simple name means) but written with its qualified name.
+     */
+    @SuppressWarnings("unchecked")
+    public static Type getTypeNode(AST ast, ITypeBinding binding, String packageName, Set<String> importedClasses, Set<String> missingClasses, Set<String> boundTypes) {
         if (binding == null) {
             return ast.newSimpleType(ast.newName("java.lang.Object"));
         }
@@ -265,7 +375,7 @@ public class CodeUtils {
         }
 
         if (binding.isArray()) {
-            Type elementType = getTypeNode(ast, binding.getElementType(), packageName, importedClasses, missingClasses);
+            Type elementType = getTypeNode(ast, binding.getElementType(), packageName, importedClasses, missingClasses, boundTypes);
             return ast.newArrayType(elementType, binding.getDimensions());
         }
 
@@ -273,7 +383,7 @@ public class CodeUtils {
             WildcardType wildcardType = ast.newWildcardType();
             ITypeBinding bound = binding.getBound();
             if (bound != null) {
-                Type boundType = getTypeNode(ast, bound, packageName, importedClasses, missingClasses);
+                Type boundType = getTypeNode(ast, bound, packageName, importedClasses, missingClasses, boundTypes);
                 if(!(boundType instanceof WildcardType wt) || wt.getBound() != null) {
                     wildcardType.setBound(boundType, binding.isUpperbound());
                 }
@@ -282,27 +392,46 @@ public class CodeUtils {
         }
 
         if (binding.isCapture()) {
-            return getTypeNode(ast, binding.getWildcard(), packageName, importedClasses, missingClasses);
+            return getTypeNode(ast, binding.getWildcard(), packageName, importedClasses, missingClasses, boundTypes);
         }
 
         if (binding.isIntersectionType()) {
-            IntersectionType intersectionType = ast.newIntersectionType();
-            for (ITypeBinding type : binding.getTypeBounds()) {
-                intersectionType.types().add(getTypeNode(ast, type, packageName, importedClasses, missingClasses));
+            //A variable or a type argument cannot have an intersection type: use its class, or the first interface.
+            ITypeBinding type = null;
+            for (ITypeBinding bound : binding.getTypeBounds()) {
+                if(type == null || type.isInterface() && bound.isClass() || isObject(type))
+                    type = isObject(bound) && type != null ? type : bound;
             }
-            return intersectionType;
+            return getTypeNode(ast, type, packageName, importedClasses, missingClasses, boundTypes);
+        }
+
+        //An anonymous class has no name: use its super type.
+        if (binding.isAnonymous()) {
+            ITypeBinding[] interfaces = binding.getInterfaces();
+            return getTypeNode(ast, interfaces.length > 0 ? interfaces[0] : binding.getSuperclass(),
+                packageName, importedClasses, missingClasses, boundTypes);
         }
 
         if (binding.isParameterizedType() || binding.isGenericType()) {
             ITypeBinding erasureBinding = binding.getErasure();
-            if(!erasureBinding.isTypeVariable())
-                checkMissingImport(erasureBinding.getQualifiedName(), packageName, importedClasses, missingClasses);
-            String erasureTypeName = erasureBinding.isNested() ? erasureBinding.getQualifiedName() : erasureBinding.getName();
-            Type erasure = ast.newSimpleType(ast.newName(erasureTypeName));
+            //A class declared in a method has only a simple name.
+            boolean isQualified = erasureBinding.isNested() && !erasureBinding.isLocal();
+            if(!erasureBinding.isTypeVariable() && !erasureBinding.isLocal())
+                isQualified |= checkMissingImport(erasureBinding.getQualifiedName(), packageName, importedClasses, missingClasses, boundTypes);
+            String erasureTypeName = isQualified ? erasureBinding.getQualifiedName() : erasureBinding.getName();
+            Type erasure = null;
+            //An inner class of a generic class needs the type arguments of both classes: Outer<K>.Inner<T>.
+            if(isInnerClass(erasureBinding)) {
+                Type outer = getTypeNode(ast, binding.getDeclaringClass(), packageName, importedClasses, missingClasses, boundTypes);
+                if(outer instanceof ParameterizedType || outer instanceof QualifiedType)
+                    erasure = ast.newQualifiedType(outer, ast.newSimpleName(erasureBinding.getName()));
+            }
+            if(erasure == null)
+                erasure = ast.newSimpleType(ast.newName(erasureTypeName));
             ParameterizedType parameterizedType = ast.newParameterizedType(erasure);
             ITypeBinding[] arguments = binding.isGenericType() ? binding.getTypeParameters() : binding.getTypeArguments();
             for (ITypeBinding typeArg : arguments) {
-                Type arg = getTypeNode(ast, typeArg, packageName, importedClasses, missingClasses);
+                Type arg = getTypeNode(ast, typeArg, packageName, importedClasses, missingClasses, boundTypes);
                 if(hasCapturedParameter(typeArg)) {
                     WildcardType wildcardType = ast.newWildcardType();
                     wildcardType.setBound(arg);
@@ -313,16 +442,47 @@ public class CodeUtils {
             return parameterizedType;
         }
 
+        // Member type of a parameterized type, e.g. AbstractPatriciaTrie<K,V>.PrefixRangeEntrySet: its qualified
+        // name has type arguments, which ast.newName() rejects. Build Outer<K,V>.Inner as a qualified type.
+        if(binding.isMember() && binding.getDeclaringClass() != null
+            && binding.getQualifiedName().contains("<")) {
+            Type outer = getTypeNode(ast, binding.getDeclaringClass(), packageName, importedClasses, missingClasses, boundTypes);
+            if(outer instanceof ParameterizedType)
+                return ast.newQualifiedType(outer, ast.newSimpleName(binding.getName()));
+            if(outer instanceof org.eclipse.jdt.core.dom.SimpleType st)
+                return ast.newSimpleType(ast.newName(st.getName().getFullyQualifiedName() + "." + binding.getName()));
+        }
+
         // Qualified Types and Simple Types
         String qualifiedName = binding.getQualifiedName();
         boolean isSkipped = false;
-        if(!binding.isTypeVariable())
-            isSkipped = checkMissingImport(qualifiedName, packageName, importedClasses, missingClasses);
+        if(!binding.isTypeVariable() && !binding.isLocal())
+            isSkipped = checkMissingImport(qualifiedName, packageName, importedClasses, missingClasses, boundTypes);
         if (isSkipped || qualifiedName.contains(".") && !isJavaLangPackage(qualifiedName)) {
             return ast.newSimpleType(ast.newName(qualifiedName));
         } else {
             return ast.newSimpleType(ast.newSimpleName(binding.getName()));
         }
+    }
+
+    /** Whether the method of a lambda expression has no result: its body is a statement, e.g., x -> list.add(x). */
+    public static boolean isVoid(LambdaExpression lambda) {
+        ITypeBinding type = lambda.resolveTypeBinding();
+        IMethodBinding method = type == null ? null : type.getFunctionalInterfaceMethod();
+        if(method != null)
+            return "void".equals(method.getReturnType().getName());
+        ITypeBinding body = lambda.getBody() instanceof Expression e ? e.resolveTypeBinding() : null;
+        return body != null && "void".equals(body.getName());
+    }
+
+    /** Whether the class is a member of another class and not static, so that it can use the type parameters of that class. */
+    private static boolean isInnerClass(ITypeBinding tb) {
+        return tb.isMember() && tb.isClass() && !Modifier.isStatic(tb.getModifiers())
+            && tb.getDeclaringClass() != null && !tb.getDeclaringClass().isInterface();
+    }
+
+    private static boolean isObject(ITypeBinding tb) {
+        return "java.lang.Object".equals(tb.getQualifiedName());
     }
 
     private static boolean hasCapturedParameter(ITypeBinding tb) {
@@ -335,10 +495,29 @@ public class CodeUtils {
         return false;
     }
 
+    /** Whether the type has to be written with its qualified name. If not, it is added to the missing imports if needed. */
+    private static boolean checkMissingImport(String qualifiedName, String packageName, Set<String> importedClasses,
+            Set<String> missingClasses, Set<String> boundTypes) {
+        //The package can have a class with the same name, e.g., ClassLoader, if the simple name is not used.
+        if(boundTypes != null && qualifiedName != null && isJavaLangPackage(qualifiedName)
+            && !boundTypes.contains(qualifiedName))
+            return true;
+        if(boundTypes != null && qualifiedName != null && !isJavaLangPackage(qualifiedName)
+            && !boundTypes.contains(qualifiedName)) {
+            String simple = "." + qualifiedToSimple(qualifiedName);
+            for(String bound : boundTypes) {
+                //Another type with this simple name is in use: write the qualified name, no import.
+                if(bound.endsWith(simple))
+                    return true;
+            }
+        }
+        return checkMissingImport(qualifiedName, packageName, importedClasses, missingClasses);
+    }
+
     private static boolean checkMissingImport(String qualifiedName, String packageName, Set<String> importedClasses,
             Set<String> missingClasses) {
         if(importedClasses != null && missingClasses != null && qualifiedName != null
-            && packageName != null && !qualifiedName.startsWith(packageName)
+            && !isInPackage(qualifiedName, packageName)
             && !isJavaLangPackage(qualifiedName)
             && !importedClasses.contains(qualifiedName)) {
             String className = qualifiedToSimple(qualifiedName);
@@ -353,6 +532,15 @@ public class CodeUtils {
         return false;
     }
 
+    /** Whether a class is in the package, not in one of its subpackages (their names start with a lower case letter). */
+    private static boolean isInPackage(String qualifiedName, String packageName) {
+        if(packageName == null)
+            return !qualifiedName.contains(".");
+        int start = packageName.length() + 1;
+        return qualifiedName.startsWith(packageName + ".") && start < qualifiedName.length()
+            && !Character.isLowerCase(qualifiedName.charAt(start));
+    }
+
     public static boolean isJavaLangPackage(String qualifiedName) {
         if(qualifiedName.startsWith("java.lang")) {
             Matcher m = pJavaLangSubPkgClasses.matcher(qualifiedName);
@@ -362,6 +550,14 @@ public class CodeUtils {
     }
 
     public static boolean compileJavaFiles(Path sourceDirectory, Path outputDirectory, String classPath) {
+        return compileJavaFiles(sourceDirectory, outputDirectory, classPath, new HashMap<>());
+    }
+
+    /**
+     * @param failedFiles the source files with compile errors are added to this map, with the lines of the errors.
+     */
+    public static boolean compileJavaFiles(Path sourceDirectory, Path outputDirectory, String classPath,
+            Map<Path, Set<Integer>> failedFiles) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
         StandardJavaFileManager fileManager = compiler.getStandardFileManager(diagnostics, null, null);
@@ -373,7 +569,12 @@ public class CodeUtils {
 
             // Prepare the compilation task
             Iterable<? extends JavaFileObject> compilationUnits = fileManager.getJavaFileObjectsFromFiles(javaFiles);
-            Iterable<String> options = Arrays.asList("-cp", classPath, "-g", "-d", outputDirectory.toString());
+            List<String> options = new ArrayList<>(Arrays.asList("-cp", classPath, "-g", "-d", outputDirectory.toString()));
+            //-Dlogicfl.compile.release=8: compile the probed classes against the Java 8 API (as Defects4J builds
+            //them), e.g. JDK 21+ SequencedMap.firstEntry() clashes with package-private firstEntry() in old code.
+            String release = System.getProperty("logicfl.compile.release");
+            if(release != null && !release.isBlank())
+                options.addAll(Arrays.asList("--release", release.trim(), "-nowarn", "-Xlint:-options"));
             CompilationTask task = compiler.getTask(null, fileManager, diagnostics, options, null, compilationUnits);
 
             // Compile the source code
@@ -385,6 +586,9 @@ public class CodeUtils {
                 System.out.println("Compilation failed!");
                 for (Diagnostic<? extends JavaFileObject> diagnostic : diagnostics.getDiagnostics()) {
                     if(diagnostic.getSource() != null) {
+                        if(diagnostic.getKind() == Diagnostic.Kind.ERROR)
+                            failedFiles.computeIfAbsent(Path.of(diagnostic.getSource().toUri()).toAbsolutePath().normalize(),
+                                k -> new TreeSet<>()).add((int)diagnostic.getLineNumber());
                         System.err.println(diagnostic.getSource().getName());
                         System.err.println(diagnostic.getMessage(null));
                         System.err.println("Line:"+diagnostic.getLineNumber());

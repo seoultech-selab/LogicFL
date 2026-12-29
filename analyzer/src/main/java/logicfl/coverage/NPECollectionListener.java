@@ -7,13 +7,21 @@ import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.launcher.TestExecutionListener;
 import org.junit.platform.launcher.TestIdentifier;
 
+import logicfl.utils.Configuration;
+
 public class NPECollectionListener implements TestExecutionListener {
 
     private String targetPrefix;
+    private String faultKind;
     private List<NPETrace> traces;
 
     public NPECollectionListener(String targetPrefix) {
+        this(targetPrefix, Configuration.FAULT_NPE);
+    }
+
+    public NPECollectionListener(String targetPrefix, String faultKind) {
         this.targetPrefix = targetPrefix;
+        this.faultKind = faultKind;
         this.traces = new ArrayList<>();
     }
 
@@ -25,10 +33,9 @@ public class NPECollectionListener implements TestExecutionListener {
             traces.add(npeTrace);
 
             Throwable throwable = testExecutionResult.getThrowable().get();
-            if(throwable instanceof NullPointerException) {
-                npeTrace.addTraces(throwable, targetPrefix);
-            } else if(throwable.getCause() instanceof NullPointerException) {
-                npeTrace.addTraces(throwable.getCause(), targetPrefix);
+            Throwable target = NPETrace.findTargetThrowable(throwable, faultKind);
+            if(target != null) {
+                npeTrace.addTraces(target, targetPrefix);
             }
         }
     }

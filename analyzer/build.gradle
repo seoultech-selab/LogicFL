@@ -34,6 +34,11 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    //The tests run LogicFL on the examples of the package 'sample', which fail on purpose.
+    dependsOn 'fatJar', 'testJar'
+    filter { includeTestsMatching 'kr.ac.seoultech.selab.logicfl.*' }
+    //The test runners keep their configuration in static fields.
+    forkEvery = 1
 }
 
 jacocoTestReport {

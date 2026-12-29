@@ -27,7 +27,7 @@ public class JUnit4TestRunner extends TestRunner {
             TestResult testResult = new TestResult();
 
             JUnitCore core = new JUnitCore();
-            NPERunListener listener = new NPERunListener(config.targetPackagePrefix);
+            NPERunListener listener = new NPERunListener(config.targetPackagePrefix, config.faultKind);
             core.addListener(listener);
             //Execute Failed Tests.
             for(String testClass : config.testsInfo.failedTests.keySet()) {

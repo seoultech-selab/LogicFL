@@ -1,53 +1,40 @@
 :- style_check(-discontiguous).
 
-:- multifile assign/3.
-:- multifile class/2.
-:- multifile method/2.
-:- multifile expr/4.
-:- multifile expr/6.
-:- multifile name/6.
-:- multifile literal/6.
-:- multifile name_ref/4.
-:- multifile code/3.
-:- multifile code/5.
-:- multifile block/5.
-:- multifile stmt/5.
-:- multifile test_failure/3.
-:- multifile trace/6.
-
-:- dynamic ref/3.
-:- dynamic val/3.
-:- dynamic argument/3.
-:- dynamic method_invoc/3.
-:- dynamic return/3.
-:- dynamic param/3.
-:- dynamic throw/3.
-:- dynamic throw/2.
-:- dynamic log_msg/1.
+%Common rules (stack traces, value transfer, code facts, utilities).
+:- include('common-rules.pl').
 
 % *** Rules for identifying NPE causes. ***
 find_npe_cause(Expr, Line, Cause, Loc) :- 
-    findall((Expr, Line, Cause, Loc), (npe(Expr, Line), cause_of(npe(Expr, Line), Cause, Loc)), TotalCauses),
+    abolish_all_tables,
+    findall((Expr, Line, Cause, Loc), npe_cause(Expr, Line, Cause, Loc), TotalCauses),
     remove_duplicates(TotalCauses, UniqueCauses),
     rank_causes(UniqueCauses, RankedCauses),
-    member((Expr, Line, Cause, Loc), RankedCauses).
+    (member((Expr, Line, Cause, Loc), RankedCauses)
+    ; findall((X, L), member((_, _, X, L), RankedCauses), Shown), added_path_cond(Shown, Cause, Loc), Expr = Cause, Line = Loc).
+
+:- dynamic exception/2.
+:- dynamic array_access/4.
+:- dynamic binop/5.
+
+:- table npe_start/1.
+
+% --- Where the localization starts. ---
+%npe_start(Start) - what identifies the null expression at the failing line:
+%observed - a null value observed by DynamicAnalyzer (null_val/2),
+%line - the expressions of the failing line which can be null (static facts only).
+npe_start(Start) :-
+    (npe(_, _) -> Start = observed
+    ; Start = line).
+
+%The null value is followed in the same way from every start, through every expression which can be null.
+%Observed values only exclude the expressions which were not null.
+npe_cause(Expr, Line, Cause, Loc) :-
+    npe_start(Start),
+    (Start == observed -> npe(Expr, Line) ; suspicious_expr(Expr, Line)),
+    cause_of(npe(Expr, Line), Cause, Loc).
 
 %Rules to idenitfy the null expression.
 npe(Expr, Line) :- candidate_line(Line), find_null_expr(Expr, Line).
-
-%Identify candidate lines using trace information.
-candidate_line(Line) :- test_failure(Failure, _, _),
-    first_target_trace(_, Line, Failure).
-first_target_trace(Trace, Line, Failure) :- 
-    target_trace(Trace, Failure, Line, Failure), 
-    \+throw_at_line(Line).
-first_target_trace(Trace, Line, Failure) :- 
-    target_trace(Trace, Next, Line, Failure),
-    Next \== Failure,
-    (is_non_target(Next) ; 
-    	trace_line(Next, NextLine, Failure),
-    	throw_at_line(NextLine)), !.
-throw_at_line(line(ClassId, LineNum)) :- stmt(_, throw_statement, _, _, range(ClassId, _, _, LineNum, _)).
 
 find_null_expr(Expr, Line) :- 
     findall((Expr, Line), null_arg_passed(Expr, Line) ; null_ref(Expr, Line), Candidates),
@@ -56,258 +43,97 @@ find_null_expr(Expr, Line) :-
 null_arg_passed(Expr, Line) :-
     trace_called_method(_, M, Line),
     find_null_arg(Expr, Line, _, M).
-%Expr is a null argument of the invocation MI, calling the method M at Line.
-trace_called_method(Trace, Method, Line) :-
-    trace(Trace, Callee, _, Line, Failure, _),
-    (trace(Callee, _, Method, _, Failure, target) ;
-        (trace(Callee, _, MethodName, _, Failure, non_target),
-        called_method(Method, MethodName, Line))).
 find_null_arg(Expr, Line, MI, M) :-
     findall((Expr, Line, MI, M), null_arg(Expr, Line, MI, M), NullArgs),
     remove_duplicates(NullArgs, Unique),
     member((Expr, Line, MI, M), Unique).
 null_arg(Expr, Line, MI, M) :-
-    val(Expr, null, Line),
+    null_val(Expr, Line),
     argument(Expr, _, MI),
     method_invoc(MI, M, Line).
 
 null_ref(Expr, Line) :- 
-    ref(Expr, _, Line), check_val(Expr, null, Line).
+    ref(Expr, _, Line), null_val(Expr, Line).
 
-%Rules to identify the cause and location from the given NPE.
-cause_of(npe(Expr, Line), Cause, Loc) :- 
-    null_arg_passed(Expr, Line),
-    Cause = Expr, Loc = Line.
-cause_of(npe(Expr, Line), Cause, Loc) :- 
-    null_arg_passed(Expr, Line),
-    originated_from(val(Expr, null, Line), (Expr1, Line1)),
-    Cause = Expr1, Loc = Line1.
-cause_of(npe(Expr, Line), Cause, Loc) :-
-    null_ref(Expr, Line),
-    Cause = Expr, Loc = Line.
-cause_of(npe(Expr, Line), Cause, Loc) :-
-    null_ref(Expr, Line),
-    originated_from(val(Expr, null, Line), (Expr1, Line1)),    
-    Cause = Expr1, Loc = Line1.
-cause_of(npe(Expr, Line), Cause, Loc) :-
-    (null_arg_passed(Expr, Line) ; null_ref(Expr, Line)),
-    can_be_transferred(val(Expr, null, Line), (Cause, Loc)).
+% --- Null expressions identified without observed values. ---
+%suspicious_expr(Expr, Line) - Expr at the failing line can be null.
+suspicious_expr(Expr, Line) :-
+    candidate_line(TraceLine),
+    findall(E-L, suspicious_at(TraceLine, E, L), Exprs),
+    member(Expr-Line, Exprs).
 
-%Rules to rank identified causes and locations.
-rank_causes(Total, Ranked) :- 
-    exclude(filter_cond, Total, Filtered),
-    include(prefer_cond, Filtered, Preferred),
-    subtract(Filtered, Preferred, Remaining),
-    append(Preferred, Remaining, Ranked).  
+%The method called at the failing line raised the exception: one of its arguments can be null.
+%Otherwise (or without such an argument), the expressions dereferenced at the line.
+suspicious_at(TraceLine, Expr, Line) :-
+    findall(E-L, (code_line(TraceLine, L), called_with(TraceLine, L, E), can_be_null(E)), Args),
+    (Args \== [] -> member(Expr-Line, Args)
+    ; dereferenced(Expr, _, TraceLine, Line), can_be_null(Expr)).
+called_with(TraceLine, Line, Arg) :-
+    trace(_, Callee, _, TraceLine, Failure, _),
+    (trace(Callee, _, Method, _, Failure, target)
+    ; trace(Callee, _, Name, _, Failure, non_target), name_ref(Method, method, Name, _)),
+    method_invoc(MI, Method, Line), argument(Arg, _, MI).
 
-prefer_cond((_, _, Cause, Loc)) :- 
-    find_method(Method, Loc), 
-    (is_null_return(Method, Cause) ;
-    	val_assigned_in_method(Cause, Loc, Method) ; 
-    	only_target_method(Method)), !.
+dereferenced(Expr, Parent, TraceLine, Line) :- code_line(TraceLine, Line), ref(Expr, Parent, Line).
+
+%can_be_null(Expr) - nothing in the code shows that Expr is not null.
+can_be_null(E) :- null_literal(E), !.
+can_be_null(E) :- (is_var(E) ; name_ref(E, q_name)), !, \+ primitive_var(E).
+can_be_null(E) :- method_invoc(E, M, _), !, \+ expr(E, class_instance_creation, _, _, _, _), \+ primitive_method(M).
+can_be_null(E) :- array_access(E, _, _, _), !.
+can_be_null(E) :- expr(E, Kind, _, _, _, _),
+    memberchk(Kind, [parenthesized_expression, cast_expression, conditional_expression, assignment, field_access]).
+%Declared with a primitive type.
+primitive_var(V) :- name(V, _, Decl, name, _, _), code(Decl, Kind, Parent, _, _),
+    (Kind == variable_declaration_fragment -> D = Parent ; D = Decl), code(_, primitive_type, D, type, _), !.
+primitive_method(M) :- find_method_decl(M, Decl), code(_, primitive_type, Decl, return_type2, _), !.
+
+%cause_of(npe(Expr, Line), Cause, Loc) - Expr itself, then the expressions its null value can come from,
+%from the nearest one to the farthest one (the number of steps).
+cause_of(npe(Expr, Line), Cause, Loc) :- null_sources([(Expr, Line)], Sources), member((Cause, Loc), Sources).
+
+%The start and all sources of its null value in the order of the number of steps.
+null_sources(Start, Sources) :- null_bfs(Start, Start, Sources).
+null_bfs([], Seen, Seen).
+null_bfs([S|Queue], Seen, Sources) :-
+    findall(N, (null_step(S, N), \+ memberchk(N, Seen)), Ns0), remove_duplicates(Ns0, Ns),
+    append(Seen, Ns, Seen1), append(Queue, Ns, Queue1), null_bfs(Queue1, Seen1, Sources).
+
+%null_step((Expr, Line), (Source, Loc)) - a null value of Expr can come from Source.
+null_step((E, L), (E1, L1)) :-
+    transfer_step((E, L), (E1, L1)), E1 \== E, can_be_null(E1), \+ observed_not_null(E1, L1).
+
+%DynamicAnalyzer observed another value than null.
+observed_not_null(E, L) :-
+    \+ null_val(E, L),
+    (type_val(E, _, L) ; length_val(E, _, L) ; int_val(E, _, L) ; bool_val(E, _, L)), !.
+
+%Assigned in the same method before the line (or anywhere, for a field).
+transfer_step((V, line(C, N)), (E1, line(C1, N1))) :-
+    is_var(V), assign(V, E1, line(C1, N1)),
+    (name_ref(V, field) -> true
+    ; C1 == C, find_method(M, line(C, N)), find_method(M, line(C, N1)), reaching_line(line(C, N1), line(C, N)), reaching_def(V, line(C1, N1), line(C, N))).
+%Copied in the same expression (parenthesized, cast and conditional expressions).
+transfer_step((E, L), (E1, L)) :- \+ is_var(E), assign(E, E1, L).
+%Passed by a caller: the calls on the stack trace if the method is on it, any call otherwise.
+transfer_step((P, _), (Arg, L1)) :-
+    param(P, N, Method), method_invoc(MI, Method, L1), argument(Arg, N, MI),
+    (trace(_, _, Method, _, _, target) ->
+        once((trace(T, _, Method, _, F, target), trace(_, T, _, TraceLine, F, _), code_line(TraceLine, L1))) ; true).
+transfer_step((P, _), (Arg, L1)) :- param(P, N, M), match_static_method(M, _, MI, L1), argument(Arg, N, MI).
+%Returned by a method of the code base.
+transfer_step((E, _), (Ret, L1)) :- method_invoc(E, Method, _), return(Ret, Method, L1).
+transfer_step((E, _), (Ret, L1)) :- method_invoc(E, Method, _), runtime_target(E, Method, Target), return(Ret, Target, L1).
+transfer_step((E, L), (Ret, L1)) :- match_static_method(Method, _, E, L), return(Ret, Method, L1).
+
+%The label of the start, to divide the results of an experiment.
+start_label(Start) :- npe_start(Start).
+
+%The causes are already ordered by the number of steps: only the ones which cannot be the fault are excluded.
+rank_causes(Total, Ranked) :- exclude(filter_cond, Total, Ranked).
+
 filter_cond((_, _, _, Loc)) :- from_test(Loc), !.
 filter_cond((_, _, _, Loc)) :- find_method(Method, Loc), arg_passing_method(Method), !.
-
-is_null_return(Method, Cause) :-
-    return(Cause, Method, Line),
-    return(Expr, Method, Line1),
-    Cause \== Expr, Line \== Line1,
-    literal(Cause, null),
-    \+ literal(Expr, null).
-val_assigned_in_method(Expr, Line, Method) :- 
-    assign(Expr, _, Line1), find_method(Method, Line1), 
-    Line = line(_, LineNum), Line1 = line(_, LineNum1),
-    LineNum >= LineNum1.
-only_target_method(Method) :- 
-    trace(Trace, Callee, Method, _, Failure, target),    
-    trace(Callee, _, _, _, Failure, non_target),
-    trace(_, Trace, _, Line, Failure, target),
-    from_test(Line).
-arg_passing_method(Method) :-
-    find_method_body(Method, Body),
-    %if a return stmt. is the first, it should be the only one.
-    stmt(_, return_statement, Body, (statements, 0), range(ClassId, _, _, Line, _)),
-    %the return stmt has a method invoc, which directly passes a param. as an arg.
-    return(Expr, _, line(ClassId, Line)),
-    method_invoc(Expr, Callee, _),
-    argument(Arg, _, Expr),
-    param(Arg, _, Method),
-    %Callee should be another method in the code base.
-    method(Callee, _), !.
-
-%Rules for common behaviour.
-originated_from(val(Expr, Val, Line), (Origin, Loc)) :-    
-    (not_from_others(Expr, Val, Line), ! ; val_first_introduced(Expr, Val, Line)),
-    Origin = Expr, Loc = Line.
-originated_from(val(Expr, Val, Line), (Origin, Loc)) :-    
-    can_be_transferred(val(Expr, Val, Line), (Expr1, Line1)),
-    (not_from_others(Expr1, null, Line1), ! ; val_first_introduced(Expr1, Val, Line1)),
-    Origin = Expr1, Loc = Line1.
-
-%This part keeps looking for another expr which transfers the value to the current expr.
-can_be_transferred(val(Expr, Val, Line), (Expr1, Line1)) :-
-    findall((Expr1, Line1), can_be_transferred_internal(val(Expr, Val, Line), (Expr1, Line1)), Pairs),
-    remove_duplicates(Pairs, UniquePairs),
-    member((Expr1, Line1), UniquePairs).
-can_be_transferred_internal(val(Expr, Val, Line), (Expr1, Line1)) :-
-	single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)) ;
-    multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), [(Expr, Line)]).
-
-single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)) :-
-    copied_from_expr(val(Expr, Val, Line), (Expr1, Line1)).
-single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)) :-
-    is_var(Expr),
-    assigned_to_var(val(Expr, Val, Line), (Expr1, Line1)).
-single_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered) :-
-    single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)),
-    \+ memberchk((Expr1, Line1), Considered).
-
-multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered) :-
-    single_step_transfer(val(Expr, Val, Line), (Expr2, Line2), Considered),
-    single_step_transfer(val(Expr2, Val, Line2), (Expr1, Line1), [(Expr2, Line2)|Considered]).
-multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered) :-
-    single_step_transfer(val(Expr, Val, Line), (Expr2, Line2), Considered),
-    multi_step_transfer(val(Expr2, Val, Line2), (Expr1, Line1), [(Expr2, Line2)|Considered]).
-
-%copied from another expression.
-copied_from_expr(val(Expr, Val, Line), (Expr1, Line1)) :-
-    find_candidates((Expr1, Line1), copied_from((Expr, Line), (Expr1, Line1))),
-    Expr1 \== Expr,
-    check_val(Expr1, Val, Line1).
-
-%assigned to a name.
-assigned_to_var(val(Name, Val, Line), (Expr1, Line1)) :-
-    check_val(Name, Val, Line),
-    assign(Name, Expr1, Line1),
-    check_val(Expr1, Val, Line1).
-
-%Val is not copied from elsewhere.
-not_from_others(Expr, Val, Line) :-
-    check_val(Expr, Val, Line),
-    \+ ((single_step_transfer(val(Expr, Val, Line), (_, Line1)), \+ from_test(Line1))).
-%Val is first introduced to Expr.
-val_first_introduced(Name, Val, Line) :-
-    is_var(Name),
-    (\+ assigned_to_var(val(Name, Val, Line), (_, _))), 
-    \+single_step_transfer(val(Name, Val, Line), (_, _)), !.
-val_first_introduced(Expr, Val, Line) :-
-    check_val(Expr, Val, Line),
-    forall(
-        single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)),
-        \+ has_val(Expr1, Val, Line1)
-    ), !.
-
-%check_val/3 is only used to verify Expr has Val at Line.
-check_val(Expr, Val, Line) :- has_val(Expr, Val, Line), !.
-
-%has_val/3 can produce candidates.
-has_val(Expr, Val, Line) :- has_val_at(Expr, Val, Line) ; has_val(Expr, Val, Line, []).
-has_val(Expr, Val, Line, Considered) :- 
-    memberchk((Expr, Line), Considered),
-    has_val_at(Expr, Val, Line).
-has_val(Expr, Val, Line, Considered) :-     
-    copied_from((Expr, Line), (Expr1, Line1)), 
-    \+ memberchk((Expr1, Line1), Considered),
-    has_val(Expr1, Val, Line1, [(Expr1, Line1)|Considered]).
-has_val(Name, Val, _, Considered) :-
-    is_var(Name),
-    copied_from((Name, _), (Expr, Line1)),
-    \+ memberchk((Expr, Line1), Considered),
-    has_val(Expr, Val, Line1, [(Expr, Line1)|Considered]).
-
-%has_val_at/3 provides base cases.
-has_val_at(Expr, Val, _) :- Expr == Val.
-has_val_at(Expr, Val, _) :- literal(Expr, Val).
-has_val_at(Expr, Val, Line) :- val(Expr, Val, Line).
-has_val_at(Expr, Val, Line) :- assign(Expr, Val, Line).
-has_val_at(Expr, Val, Line) :- val(Expr1, Val, Line), assign(Expr1, Expr, Line).
-has_val_at(Expr, Val, Line) :- copied_from((Expr, Line), (Val, _)).
-
-copied_from((Expr, Line), (Expr1, Line)) :- assign(Expr, Expr1, Line).
-copied_from((Expr, _), (Expr1, Line1)) :- param(Expr, N, M), method_invoc(MI, M, Line1), argument(Expr1, N, MI).
-copied_from((Expr, Line), (Expr1, Line1)) :- method_invoc(Expr, M, Line), return(Expr1, M, Line1).
-copied_from((Expr, _), (Expr1, Line1)) :- 
-    param(Expr, N, M), 
-    match_static_method(M, _, MI, Line1),
-    argument(Expr1, N, MI).
-copied_from((Expr, Line), (Expr1, Line1)) :- 
-    match_static_method(M, _, Expr, Line),
-    method_invoc(Expr, M, Line), 
-    return(Expr1, M, Line1).
-
-%Rules for analyze and extract info. from collected facts
-name_ref(Name, Type) :- name_ref(Name, Type, _, _), !.
-expr(Expr) :- expr(Expr, _), !.
-expr(Expr, Code) :- 
-    expr(Expr, _, _, _, _, Code) ;
-    expr(Expr, _, _, Code) ;
-    name(Expr, _, _, _, _, Code) ;
-    literal(Expr, _, _, _, _, Code), !.
-literal(Literal, Val) :- literal(Literal, _, _, _, _, Val), !.
-code(CodeId, Parent, Range) :- 
-    code(CodeId, _, Parent, _, Range) ;
-    block(CodeId, _, Parent, _, Range) ;
-    stmt(CodeId, _, Parent, _, Range) ;
-    expr(CodeId, _, Parent, _, Range, _) ;
-    name(CodeId, _, Parent, _, Range, _) ;
-    literal(CodeId, _, Parent, _, Range, _).
-
-assign(Name, Expr1, Line) :- is_var(Name), ref(Name, Expr, Line), assign(Expr, Expr1, Line).
-is_var(Name) :- name_ref(Name, var) ; name_ref(Name, param) ; name_ref(Name, field), !.
-find_method(Method, line(Class, LineNum)) :-
-    method(Method, range(Class, _, _, StartLine, EndLine)),
-    StartLine =< LineNum, EndLine >= LineNum, !.
-called_method(Method, MethodName, Line) :-
-    method_invoc(_, Method, Line),
-    name_ref(Method, method, MethodName, _).
-find_method_body(Method, Body) :-
-    find_method_decl(Method, MethodDecl),
-    block(Body, block, MethodDecl, body, _).
-find_method_decl(Method, MethodDecl) :-
-    method(Method, Range),
-    code(MethodDecl, method_declaration, _, _, Range).
-
-%Handling stack trace information.
-match_static_method(Method, StaticMethod, Expr, Line) :- 
-    trace(Trace, _, Method, _, Failure, _),
-    trace(_, Trace, _, Line, Failure, _), %this is the line calling the Method.
-    name_ref(Method, method, MethodName, _), !,
-    name_ref(StaticMethod, method, MethodName, _),
-    StaticMethod \== Method,
-    method_invoc(Expr, StaticMethod, Line), !.
-trace_line(Trace, Line, Failure) :-
-    trace(Trace, _, _, Line, Failure, _).
-is_non_target(Trace) :-
-    trace(Trace, _, _, _, _, non_target).
-target_trace(Trace, Callee, Line, Failure) :-
-    trace(Trace, Callee, _, Line, Failure, target).
-from_test(line(ClassId, _)) :-
-    class(ClassId, ClassName), is_test_class(ClassName), !.
-is_test_class(ClassName) :-
-    test_failure(_, ClassName, _).
-
-
-%Common utilities for convenience.
-remove_duplicates([], []).
-remove_duplicates([H|T], [H|Unique]) :-
-    remove_all(H, T, Removed),
-    remove_duplicates(Removed, Unique).
-
-remove_all(X, List, Result) :-
-    exclude(==(X), List, Result).
-
-find_candidates((Expr, Line), Pred) :-
-    findall((Expr, Line), Pred, Exprs),
-    remove_duplicates(Exprs, Unique),
-    member((Expr, Line), Unique).
-    
-
-logging(Message) :- format(atom(M), '~w', [Message]), assertz(log_msg(M)).
-logging(Message, Arg) :- format(atom(M), Message, Arg), assertz(log_msg(M)).
-
-pop_log(Messages) :-
-    findall(M, log_msg(M), Messages),
-    retractall(log_msg(_)).
 
 %Generate simple, direct messages for FL results.
 explain((X, L, Cause, Code, Loc), Explanation) :-
@@ -316,3 +142,7 @@ explain([], []).
 explain([(X, L, Cause, Code, Loc)|RestTuples], [Explanation|RestExplanations]) :-
     explain((X, L, Cause, Code, Loc), Explanation),
     explain(RestTuples, RestExplanations).    
+
+%Values followed by the rules, and the line of the failing method (path_depth/1).
+tracked_value(X) :- npe_cause(_, _, X, _).
+failing_line(_) :- fail.

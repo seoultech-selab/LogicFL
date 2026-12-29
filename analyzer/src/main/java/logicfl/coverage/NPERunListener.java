@@ -7,12 +7,20 @@ import org.junit.runner.Description;
 import org.junit.runner.notification.Failure;
 import org.junit.runner.notification.RunListener;
 
+import logicfl.utils.Configuration;
+
 public class NPERunListener extends RunListener {
     private String targetPrefix;
+    private String faultKind;
     private List<NPETrace> traces;
 
     public NPERunListener(String targetPrefix) {
+        this(targetPrefix, Configuration.FAULT_NPE);
+    }
+
+    public NPERunListener(String targetPrefix, String faultKind) {
         this.targetPrefix = targetPrefix;
+        this.faultKind = faultKind;
         this.traces = new ArrayList<>();
     }
 
@@ -50,10 +58,9 @@ public class NPERunListener extends RunListener {
             NPETrace npeTrace = new NPETrace(info);
             traces.add(npeTrace);
 
-            if(throwable instanceof NullPointerException) {
-                npeTrace.addTraces(throwable, targetPrefix);
-            } else if(throwable.getCause() instanceof NullPointerException) {
-                npeTrace.addTraces(throwable.getCause(), targetPrefix);
+            Throwable target = NPETrace.findTargetThrowable(throwable, faultKind);
+            if(target != null) {
+                npeTrace.addTraces(target, targetPrefix);
             }
         }
     }

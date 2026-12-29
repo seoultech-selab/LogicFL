@@ -1,0 +1,8 @@
+{"npe.traces": [{
+    "test.method": "testRun",
+    "traces": [
+        {"is_target": true, "method": "nameOf", "line": 12, "class": "sample.probefix2.Chain"},
+        {"is_target": true, "method": "run", "line": 16, "class": "sample.probefix2.Chain"}
+    ],
+    "test.class": "sample.probefix2.ChainTest"
+}]}

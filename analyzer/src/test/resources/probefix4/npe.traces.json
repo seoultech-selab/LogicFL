@@ -1,0 +1,16 @@
+{
+    "npe.traces": [
+        {
+            "test.method": "testRun",
+            "test.class": "sample.probefix4.TypesTest",
+            "traces": [
+                {
+                    "is_target": true,
+                    "method": "failures",
+                    "line": 138,
+                    "class": "sample.probefix4.Types"
+                }
+            ]
+        }
+    ]
+}

@@ -192,6 +192,8 @@ public class NameRef {
                 prefix = String.valueOf(T_NONE.charAt(0));;
         }
         String convertedName = CodeUtils.camelToLower(kind == K_QUALIFIED ? CodeUtils.qualifiedToSimple(name) : name);
+        //Java identifiers may contain '$' or non-ASCII letters, which are not valid in unquoted Prolog atoms.
+        convertedName = convertedName.replaceAll("[^a-z0-9_]", "_");
         return String.join("", prefix, DELIM, convertedName, DELIM, String.valueOf(index));
     }
 

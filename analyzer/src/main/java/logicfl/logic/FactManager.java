@@ -1,5 +1,9 @@
 package logicfl.logic;
 
+import logicfl.logic.codefacts.Stmt;
+
+import logicfl.logic.codefacts.Range;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -70,8 +74,9 @@ public class FactManager {
             case 'D':                
             case 'f':
             case 'F':
-                //Skip if it's an octal or a hexadecimal number.
-                if(s.startsWith("0x") || (s.startsWith("0") && !s.startsWith("0.")))
+                //Skip if it's a hexadecimal number (d and f are hex digits there).
+                //Octal literals cannot end with d or f, so 0d or 017f is a floating point number.
+                if(s.startsWith("0x") || s.startsWith("0X"))
                     break;
                 numStr = s.substring(0, s.length()-1);
                 numStr = String.valueOf(Double.parseDouble(numStr));
@@ -85,6 +90,10 @@ public class FactManager {
             //For hexadecimal floating point, use the token itself for the moment.
             if(s.contains(".") && s.contains("x"))
                 numStr = getQuotedString(s);
+            else if(!s.startsWith("0x") && !s.startsWith("0X")
+                    && (s.startsWith(".") || s.endsWith(".") || s.contains("e") || s.contains("E")))
+                //Forms such as .5, 5. or 1e10 are valid in Java but not as Prolog numbers.
+                numStr = String.valueOf(Double.parseDouble(s));
             else
                 numStr = s;
         }
@@ -100,6 +109,36 @@ public class FactManager {
                             .replaceAll("\r", "\\\\r")
                             .replaceAll("\"", "\\\\\"");
         return escaped;
+    }
+
+    /**
+     * Quotes a Java string value for Prolog.
+     * Non-printable and non-ASCII characters are written as Prolog hex escapes,
+     * and lone surrogates (which Prolog rejects) as the text of a Java unicode escape.
+     */
+    public static String toPrologQuoted(String value, char quote) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(quote);
+        for(int i=0; i<value.length(); i++) {
+            char c = value.charAt(i);
+            if(c == '\\' || c == quote) {
+                sb.append('\\').append(c);
+            } else if(c == '\n') {
+                sb.append("\\n");
+            } else if(c == '\r') {
+                sb.append("\\r");
+            } else if(c == '\t') {
+                sb.append("\\t");
+            } else if(Character.isSurrogate(c)) {
+                sb.append(String.format("\\\\u%04X", (int)c));
+            } else if(c < 0x20 || c > 0x7e) {
+                sb.append(String.format("\\x%X\\", (int)c));
+            } else {
+                sb.append(c);
+            }
+        }
+        sb.append(quote);
+        return sb.toString();
     }
 
     public static String getDoubleQuotedString(String str) {
@@ -161,10 +200,13 @@ public class FactManager {
                 }
             }
             exportNPETrace(failure, sb);
+            exportFailureFacts(failureId, trace, sb);
         }
         sb.append("\n\n");
 
         exportFactsToFile(config.flFactsPath, sb.toString(), false, MARKER_STATIC_START, MARKER_STATIC_END);
+        //Values observed for the previous static facts do not match the new ids and lines.
+        Files.deleteIfExists(config.dynamicFactsPath);
         System.out.println("FL Facts are exported to " + config.flFactsPath);
 
         StringBuffer sbCode = new StringBuffer();
@@ -187,7 +229,47 @@ public class FactManager {
                 methodId = getQuotedString(st.methodName);
             }
         }
-        return new Trace(traceId, parentId, methodId, new Line(classId, st.lineNum), failureId, st.isTarget);
+        return new Trace(traceId, parentId, methodId, new Line(classId, traceLine(facts, classId, st.lineNum)),
+            failureId, st.isTarget);
+    }
+
+    /**
+     * The line of a stack frame as the code facts have it. The JVM gives the line of the call or access that failed;
+     * in a statement over several lines (a chained call: a.b()\n .c().d()) that can be a continuation line, while the
+     * facts (and probes) of the chain are at the line where it starts. When no code fact is at the frame's line, the
+     * start line of the innermost statement that contains it is used instead; otherwise the line is kept.
+     */
+    private static int traceLine(Facts facts, String classId, int lineNum) {
+        if(classId == null || lineNum <= 0 || facts.getStmtMap(classId) == null)
+            return lineNum;
+        String lineStr = "line(" + classId + ", " + lineNum + ")";
+        List<Predicate> preds = facts.getPredicates(classId);
+        if(preds != null && preds.stream().anyMatch(p -> p.toString().contains(lineStr)))
+            return lineNum;
+        Range best = null;
+        for(Stmt stmt : facts.getStmtMap(classId).values()) {
+            Range r = stmt.getRange();
+            if(r == null || r.getStartLine() == lineNum)
+                return lineNum;
+            if(r.getStartLine() < lineNum && lineNum <= r.getEndLine()
+                && (best == null || r.getStartLine() > best.getStartLine()
+                    || (r.getStartLine() == best.getStartLine() && r.getEndLine() < best.getEndLine())))
+                best = r;
+        }
+        if(best == null)
+            return lineNum;
+        String startStr = "line(" + classId + ", " + best.getStartLine() + ")";
+        //Only when the statement has facts at its start line.
+        if(preds != null && preds.stream().anyMatch(p -> p.toString().contains(startStr)))
+            return best.getStartLine();
+        return lineNum;
+    }
+
+    private static void exportFailureFacts(String failureId, NPETrace trace, StringBuffer sb) {
+        if(trace.exception == null)
+            return;
+        sb.append("\n");
+        sb.append(new FailureFact(FailureFact.EXCEPTION, failureId, getQuotedString(trace.exception)).toFactString());
     }
 
     private static void exportNPETrace(TestFailure failure, StringBuffer sb) {
@@ -334,7 +416,7 @@ public class FactManager {
 
     public static String exportDynamicFacts(Path path, List<? extends Predicate> predicates) throws IOException {
         String facts = "\n" + FactManager.getFactStrings(predicates) + "\n";
-        exportFactsToFile(path, facts, true, MARKER_DYNAMIC_START, MARKER_DYNAMIC_END);
+        exportFactsToFile(path, DISABLE_DISCONTIGUOUS + facts, false, MARKER_DYNAMIC_START, MARKER_DYNAMIC_END);
         return facts;
     }
 

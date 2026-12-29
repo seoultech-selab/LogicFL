@@ -31,11 +31,11 @@ public class Literal extends Expr {
     public Literal(ASTNode node, String classId, int index, CodeEntity parent, Loc locInParent) {
         super(createId(classId, index), classId, node, parent, locInParent);
         if(node instanceof StringLiteral str) {
-            this.value = str.getEscapedValue();
+            this.value = FactManager.toPrologQuoted(str.getLiteralValue(), '"');
         } else if(node instanceof NumberLiteral number) {
             this.value = FactManager.getNumberString(number.getToken());
         } else if(node instanceof CharacterLiteral character) {
-            this.value = character.getEscapedValue();
+            this.value = FactManager.toPrologQuoted(String.valueOf(character.charValue()), '\'');
         } else if(node instanceof BooleanLiteral bool) {
             this.value = String.valueOf(bool.booleanValue());
         } else if(node instanceof NullLiteral) {

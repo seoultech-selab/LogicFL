@@ -8,7 +8,8 @@ import org.eclipse.jdt.core.dom.ASTVisitor;
 import org.eclipse.jdt.core.dom.CompilationUnit;
 import org.eclipse.jdt.core.dom.MethodDeclaration;
 
-import kr.ac.seoultech.selab.logicfl.utils.CodeUtils;
+import logicfl.utils.CodeUtils;
+import org.eclipse.jdt.core.dom.SimpleName;
 
 public class Sample3 {
 
@@ -33,58 +34,61 @@ public class Sample3 {
 
     public Supplier<String> lambdaSample() {
         int PROBE_START_LINE_26 = 26;
-		Supplier<String> sample3_expr7_line_26 = () -> {
+		Supplier<String> sample3_expr10_line_26 = () -> {
 			Integer f_num_5_line_26 = this.num;
-			String sample3_expr8_line_26 = f_num_5_line_26.toString();
-			return sample3_expr8_line_26;
+			String sample3_expr11_line_26 = f_num_5_line_26.toString();
+			return sample3_expr11_line_26;
 		};
 		int PROBE_END_LINE_26 = 26;
-		return sample3_expr7_line_26;
+		return sample3_expr10_line_26;
     }
 
     @Override
     public String toString() {
         int PROBE_START_LINE_31 = 31;
-		Supplier<String> sample3_expr11_line_31 = this.lambdaSample();
-		String sample3_expr10_line_31 = sample3_expr11_line_31.get();
+		Supplier<String> sample3_expr15_line_31 = this.lambdaSample();
+		String sample3_expr14_line_31 = sample3_expr15_line_31.get();
 		int PROBE_END_LINE_31 = 31;
-		String s = sample3_expr10_line_31;
+		String s = sample3_expr14_line_31;
         int PROBE_START_LINE_32 = 32;
 		String f_str_4_line_32 = str;
 		Integer f_num_5_line_32 = num;
-		String sample3_expr14_line_32 = f_num_5_line_32.toString();
+		String sample3_expr18_line_32 = f_num_5_line_32.toString();
 		Object f_obj_6_line_32 = obj;
-		String sample3_expr15_line_32 = f_obj_6_line_32.toString();
+		String sample3_expr19_line_32 = f_obj_6_line_32.toString();
 		String v_s_7_line_32 = s;
-		String sample3_expr13_line_32 = String.join("/", f_str_4_line_32, sample3_expr14_line_32,
-				sample3_expr15_line_32, v_s_7_line_32);
+		String sample3_expr17_line_32 = String.join("/", f_str_4_line_32, sample3_expr18_line_32,
+				sample3_expr19_line_32, v_s_7_line_32);
 		int PROBE_END_LINE_32 = 32;
-		return sample3_expr13_line_32;
+		return sample3_expr17_line_32;
     }
 
     public List<String> getMethods(String source) {
         List<String> methods = new ArrayList<>();
         int PROBE_START_LINE_37 = 37;
 		String p_source_8_line_37 = source;
-		Object sample3_expr17_line_37 = CodeUtils.getCompilationUnit(p_source_8_line_37);
+		CompilationUnit sample3_expr21_line_37 = CodeUtils.getCompilationUnit(p_source_8_line_37);
 		int PROBE_END_LINE_37 = 37;
-		CompilationUnit cu = sample3_expr17_line_37;
+		CompilationUnit cu = sample3_expr21_line_37;
         int PROBE_START_LINE_38 = 45;
-		Object sample3_expr19_line_38 = getVisitor(new ASTVisitor() {
+		org.eclipse.jdt.core.dom.CompilationUnit v_cu_10_line_38 = cu;
+		org.eclipse.jdt.core.dom.ASTVisitor sample3_expr23_line_38 = getVisitor(new ASTVisitor() {
 			@Override
 			public boolean visit(MethodDeclaration node) {
-				Object sample3_expr22_line_41 = node.getName();
-				Object sample3_expr21_line_41 = sample3_expr22_line_41.toString();
-				String methodName = sample3_expr21_line_41;
+				org.eclipse.jdt.core.dom.MethodDeclaration p_node_11_line_41 = node;
+				org.eclipse.jdt.core.dom.SimpleName sample3_expr26_line_41 = p_node_11_line_41.getName();
+				String sample3_expr25_line_41 = sample3_expr26_line_41.toString();
+				String methodName = sample3_expr25_line_41;
 				List<String> v_methods_9_line_42 = methods;
-				String v_method_name_10_line_42 = methodName;
-				v_methods_9_line_42.add(v_method_name_10_line_42);
-				Object sample3_expr24_line_43 = super.visit(node);
-				return sample3_expr24_line_43;
+				String v_method_name_12_line_42 = methodName;
+				v_methods_9_line_42.add(v_method_name_12_line_42);
+				org.eclipse.jdt.core.dom.MethodDeclaration p_node_11_line_43 = node;
+				boolean sample3_expr28_line_43 = super.visit(p_node_11_line_43);
+				return sample3_expr28_line_43;
 			}
 		});
 		int PROBE_END_LINE_38 = 45;
-		cu.accept(sample3_expr19_line_38);
+		v_cu_10_line_38.accept(sample3_expr23_line_38);
         int PROBE_START_LINE_46 = 46;
 		List<String> v_methods_9_line_46 = methods;
 		int PROBE_END_LINE_46 = 46;
@@ -92,6 +96,9 @@ public class Sample3 {
     }
 
     public ASTVisitor getVisitor(ASTVisitor visitor) {
-        return visitor;
+        int PROBE_START_LINE_50 = 50;
+		org.eclipse.jdt.core.dom.ASTVisitor p_visitor_13_line_50 = visitor;
+		int PROBE_END_LINE_50 = 50;
+		return p_visitor_13_line_50;
     }
 }

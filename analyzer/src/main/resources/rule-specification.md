@@ -1,8 +1,19 @@
 ## LogicFL's Rules Specifications
 
-LogicFL leverages several sets of rules defined to represent different knowledge related to identify causes of Null Pointer Exception (NPE). These rules are defined based on facts collected from source code and test execution. (i.e., work with facts defined in fact specification.)
+LogicFL leverages several sets of rules defined to represent different knowledge related to identify causes of an exception: Null Pointer Exceptions (NPE), index-related exceptions, precondition exceptions and type exceptions. These rules are defined based on facts collected from source code and test execution. (i.e., work with facts defined in fact specification.)
 
-Each Knowledge Base (KB) should be constructed for each NPE bug. Mixing facts from different bugs may lead to unexpected results. 
+The rules are in six files. A fault kind (``fault.kind`` in ``config.properties``) uses the file with its name, which includes the shared files.
+
+* ``common-rules.pl``: rules shared by all fault kinds - stack traces (``candidate_line/1``, ``trace_called_method/3``), assignments reaching a line (``reaching_def/3``), code facts and utilities.
+* ``backtrack-rules.pl``: backtracking from a failure point and ranking of candidates, shared by the index, precondition and type exceptions. It includes ``common-rules.pl``.
+* ``npe-rules.pl``: rules for Null Pointer Exceptions. It includes ``common-rules.pl``.
+* ``oob-rules.pl``, ``precond-rules.pl``, ``cast-rules.pl``: rules for index-related, precondition and type exceptions. They include ``backtrack-rules.pl``.
+
+This document describes the main rules. The comments in the rule files describe every rule.
+
+Each Knowledge Base (KB) should be constructed for each bug. Mixing facts from different bugs may lead to unexpected results. 
+
+## Rules for Null Pointer Exceptions (``npe-rules.pl``)
 
 ### Starting Point
 
@@ -17,15 +28,30 @@ Each Knowledge Base (KB) should be constructed for each NPE bug. Mixing facts fr
 *Rule definition*
 ```
 find_npe_cause(Expr, Line, Cause, Loc) :- 
-    findall((Expr, Line, Cause, Loc), (npe(Expr, Line), cause_of(npe(Expr, Line), Cause, Loc)), TotalCauses),
+    abolish_all_tables,
+    findall((Expr, Line, Cause, Loc), npe_cause(Expr, Line, Cause, Loc), TotalCauses),
     remove_duplicates(TotalCauses, UniqueCauses),
     rank_causes(UniqueCauses, RankedCauses),
-    member((Expr, Line, Cause, Loc), RankedCauses).
+    (member((Expr, Line, Cause, Loc), RankedCauses)
+    ; findall((X, L), member((_, _, X, L), RankedCauses), Shown), added_path_cond(Shown, Cause, Loc), Expr = Cause, Line = Loc).
 ```
 
-This predicate is used for the main query. It will identify all possible ``Expr`` and ``Line`` pairs identified by ``npe(Expr, Line)``, which may cause an NPE in the KB. If you want to identify causes for a specific NPE, caused by a certain expression or thrown at a certain line, you can set ``Expr`` and ``Line`` repsectively.
+This predicate is used for the main query. It will identify the causes for all possible ``Expr`` and ``Line`` pairs (``npe(Expr, Line)``, or ``suspicious_expr(Expr, Line)`` without observed values) with ``npe_cause/4``. If you want to identify causes for a specific NPE, caused by a certain expression or thrown at a certain line, you can set ``Expr`` and ``Line`` repsectively.
 
-It removes duplicates for a tuple (``Expr``, ``Line``, ``Cause``, ``Loc``) using ``remove_duplicates/2``, and rank identified candidates with ``rank_causes/2``, then provides each candidate one-by-one with ``member/2``.
+It removes duplicates for a tuple (``Expr``, ``Line``, ``Cause``, ``Loc``) using ``remove_duplicates/2``, and rank identified candidates with ``rank_causes/2``, then provides each candidate one-by-one with ``member/2``. After them, it provides the conditions on the path to the failure (``added_path_cond/3``, see below), for which ``Expr`` and ``Line`` are the condition itself.
+
+#### npe_start(Start).
+
+What identifies the null expression, the first one available of the followings.
+
+* ``observed``: a null value observed by ``DynamicAnalyzer`` (``null_val/2``, ``npe(Expr, Line)``).
+* ``line``: the arguments of the call at the failing line, if the exception was raised in the called method; otherwise the expressions dereferenced at the line. Only expressions which can be null are considered.
+
+#### cause_of(npe(Expr, Line), Cause, Loc), null_step((Expr, Line), (Source, Loc)).
+
+The null value is followed in the same way from every start: ``Expr`` itself, then the expressions the value can come from, from the nearest one to the farthest one (the number of ``null_step/2``).
+``null_step/2`` is a step to an assignment reaching the line (``reaching_line/2``, ``reaching_def/3``), an argument of a caller (on the stack trace, if the method is on it), or a returned value.
+``can_be_null/1`` excludes expressions which are not null in the code (literals, object creations, primitive types), and with observed values, expressions observed with another value are excluded.
 
 ### Rules to Identify Null Expressions
 
@@ -106,7 +132,7 @@ find_null_expr(Expr, Line) :-
 ```
 
 ``find_null_expr/2`` finds all null expressions which are null at the identified candidate lines.
-It first lists up all null expressions identified by ``null_arg_passed/2`` and ``nel_ref``.
+It first lists up all null expressions identified by ``null_arg_passed/2`` and ``null_ref/2``.
 Then it removes duplicates and provides candidate expressions one-by-one.
 
 
@@ -131,7 +157,7 @@ find_null_arg(Expr, Line, MI, M) :-
     remove_duplicates(NullArgs, Unique),
     member((Expr, Line, MI, M), Unique).
 null_arg(Expr, Line, MI, M) :-
-    val(Expr, null, Line),
+    null_val(Expr, Line),
     argument(Expr, _, MI),
     method_invoc(MI, M, Line).    
 ```
@@ -154,28 +180,12 @@ In the example, ``arg1`` and ``arg2`` can be candidates, and ``find_null_arg/4``
 *Rule definition*
 ```
 null_ref(Expr, Line) :- 
-    ref(Expr, _, Line), check_val(Expr, null, Line).  
+    ref(Expr, _, Line), null_val(Expr, Line).
 ```
 
 ``null_ref/2`` identifies a null expression ``Expr`` which is referenced at ``Line``.
 Referenced expressions can be found with facts ``ref/3``.
-Then for each referenced expression, ``check_val/3`` verifies whether ``Expr`` is null at ``Line``.
-
-#### null_ref(Expr, Line).
-
-*Parameters*
-* ``Expr``: an expression which is null and causes the NPE.
-* ``Line``: a code line where an NPE is thrown.
-
-*Rule definition*
-```
-null_ref(Expr, Line) :- 
-    ref(Expr, _, Line), check_val(Expr, null, Line).  
-```
-
-``null_ref/2`` identifies a null expression ``Expr`` which is referenced at ``Line``.
-Referenced expressions can be found with facts ``ref/3``.
-Then for each referenced expression, ``check_val/3`` verifies whether ``Expr`` is null at ``Line``.
+Then for each referenced expression, the fact ``null_val/2`` shows whether ``Expr`` was null at ``Line``.
 
 ### Rules to Identify Candidates of NPE Causes
 
@@ -189,30 +199,52 @@ Then for each referenced expression, ``check_val/3`` verifies whether ``Expr`` i
 
 *Rule definition*
 ```
-cause_of(npe(Expr, Line), Cause, Loc) :- 
-    null_arg_passed(Expr, Line),
-    Cause = Expr, Loc = Line.
-cause_of(npe(Expr, Line), Cause, Loc) :- 
-    null_arg_passed(Expr, Line),
-    originated_from(val(Expr, null, Line), (Expr1, Line1)),
-    Cause = Expr1, Loc = Line1.
-cause_of(npe(Expr, Line), Cause, Loc) :-
-    null_ref(Expr, Line),
-    Cause = Expr, Loc = Line.
-cause_of(npe(Expr, Line), Cause, Loc) :-
-    null_ref(Expr, Line),
-    originated_from(val(Expr, null, Line), (Expr1, Line1)),    
-    Cause = Expr1, Loc = Line1.
-cause_of(npe(Expr, Line), Cause, Loc) :-
-    (null_arg_passed(Expr, Line) ; null_ref(Expr, Line)),
-    can_be_transferred(val(Expr, null, Line), (Cause, Loc)). 
+cause_of(npe(Expr, Line), Cause, Loc) :- null_sources([(Expr, Line)], Sources), member((Cause, Loc), Sources).
+
+%The start and all sources of its null value in the order of the number of steps.
+null_sources(Start, Sources) :- null_bfs(Start, Start, Sources).
+null_bfs([], Seen, Seen).
+null_bfs([S|Queue], Seen, Sources) :-
+    findall(N, (null_step(S, N), \+ memberchk(N, Seen)), Ns0), remove_duplicates(Ns0, Ns),
+    append(Seen, Ns, Seen1), append(Queue, Ns, Queue1), null_bfs(Queue1, Seen1, Sources).
 ```
 
 ``cause_of/3`` identifies NPE causes (``Cause``) and their locations (``Loc``) for each null expression ``Expr`` at ``Line``.
-There are five rules for ``cause_of/3`` which produces candidates in a specific order.
-Firstly, null arguments (``null_arg_passed/2``) are considered, and origins of the null argumnets are considered after that.
-Next, null references (``null_ref/2``) and their origins are considered.
-Finally, any expressions which may transfer null value to null arguments and null references are considered.
+The first cause is ``Expr`` itself, and the others are found by a breadth-first search over ``null_step/2``, hence they are ordered by the number of steps.
+
+#### null_step((Expr, Line), (Source, Loc)).
+
+*Rule definition*
+```
+null_step((E, L), (E1, L1)) :-
+    transfer_step((E, L), (E1, L1)), E1 \== E, can_be_null(E1), \+ observed_not_null(E1, L1).
+
+%DynamicAnalyzer observed another value than null.
+observed_not_null(E, L) :-
+    \+ null_val(E, L),
+    (type_val(E, _, L) ; length_val(E, _, L) ; int_val(E, _, L) ; bool_val(E, _, L)), !.
+
+%Assigned in the same method before the line (or anywhere, for a field).
+transfer_step((V, line(C, N)), (E1, line(C1, N1))) :-
+    is_var(V), assign(V, E1, line(C1, N1)),
+    (name_ref(V, field) -> true
+    ; C1 == C, find_method(M, line(C, N)), find_method(M, line(C, N1)), reaching_line(line(C, N1), line(C, N)), reaching_def(V, line(C1, N1), line(C, N))).
+%Copied in the same expression (parenthesized, cast and conditional expressions).
+transfer_step((E, L), (E1, L)) :- \+ is_var(E), assign(E, E1, L).
+%Passed by a caller: the calls on the stack trace if the method is on it, any call otherwise.
+transfer_step((P, _), (Arg, L1)) :-
+    param(P, N, Method), method_invoc(MI, Method, L1), argument(Arg, N, MI),
+    (trace(_, _, Method, _, _, target) ->
+        once((trace(T, _, Method, _, F, target), trace(_, T, _, TraceLine, F, _), code_line(TraceLine, L1))) ; true).
+transfer_step((P, _), (Arg, L1)) :- param(P, N, M), match_static_method(M, _, MI, L1), argument(Arg, N, MI).
+%Returned by a method of the code base.
+transfer_step((E, _), (Ret, L1)) :- method_invoc(E, Method, _), return(Ret, Method, L1).
+transfer_step((E, _), (Ret, L1)) :- method_invoc(E, Method, _), runtime_target(E, Method, Target), return(Ret, Target, L1).
+transfer_step((E, L), (Ret, L1)) :- match_static_method(Method, _, E, L), return(Ret, Method, L1).
+```
+
+``null_step/2`` is one step from an expression to an expression which its null value can come from.
+``transfer_step/2`` describes the steps: an assignment, an expression copied in the same expression, an argument passed by a caller, and a returned value. The value can be returned by the method which the call names, or by the method of the observed runtime class (``runtime_target/3``, see Rules Using Observed Values).
 
 ### Rules to Rank Candidates
 
@@ -225,82 +257,16 @@ Finally, any expressions which may transfer null value to null arguments and nul
 *Rule definition*
 ```
 rank_causes(Total, Ranked) :- 
-    exclude(filter_cond, Total, Filtered),
-    include(prefer_cond, Filtered, Preferred),
-    subtract(Filtered, Preferred, Remaining),
-    append(Preferred, Remaining, Ranked).  
+    exclude(filter_cond, Total, Ranked).
 
-prefer_cond((_, _, Cause, Loc)) :- 
-    find_method(Method, Loc), 
-    (is_null_return(Method, Cause) ;
-    	val_assigned_in_method(Cause, Loc, Method) ; 
-    	only_target_method(Method)), !.
 filter_cond((_, _, _, Loc)) :- from_test(Loc), !.
 filter_cond((_, _, _, Loc)) :- find_method(Method, Loc), arg_passing_method(Method), !.
 ```
 
-``rank_causes/2`` applies ``prefer_cond/1`` and ``filter_cond/`` to rank given candidates.
-It first excludes all candidates which fit to ``filter_cond/1``.
-Then it ranks up candidates which satisfy ``prefer_cond/1``.
-The original order of candidates in ``Total`` is preserved during this process.
+``rank_causes/2`` excludes all candidates which fit to ``filter_cond/1``.
+The order of candidates in ``Total`` is preserved: a cause closer to the null expression is ranked higher.
 Note that ``find_method/2`` and ``from_test/1`` predicates are considered as rules to describe common behaviour (or knowledge) about programs, not specially designed for NPEs.
 
-
-#### is_null_return(Method, Cause).
-
-*Parameters*
-* ``Method``: the id of a method which ``Cause`` belongs.
-* ``Cause``: a code fragment identified as a candidate.
-
-*Rule definition*
-```
-is_null_return(Method, Cause) :-
-    return(Cause, Method, Line),
-    return(Expr, Method, Line1),
-    Cause \== Expr, Line \== Line1,
-    literal(Cause, null),
-    \+ literal(Expr, null).
-```
-
-``is_null_return(Method, Cause)`` checks that ``Cause`` is a null literal returned in ``Method``, and there is another return statement returns other than a null literal.
-Currently, facts ``return/3`` are only collected if they are excuted. 
-Hence ``is_null_return/2`` indicates that ``Method`` is called multiple times, and it returns something other than null.
-
-#### val_assigned_in_method(Expr, Line, Method).
-
-*Parameters*
-* ``Expr``: a list of candidates need to be ranked.
-* ``Line``: a code line which ``Expr`` exists.
-* ``Method``: the id of a method which ``Expr`` belongs.
-
-*Rule definition*
-```
-val_assigned_in_method(Expr, Line, Method) :- 
-    assign(Expr, _, Line1), find_method(Method, Line1), 
-    Line = line(_, LineNum), Line1 = line(_, LineNum1),
-    LineNum >= LineNum1.
-```
-
-For given ``Expr`` and ``Line``, ``val_assigned_in_method/3`` checks whether there is an assignment at ``Line1`` to ``Expr`` in the same method which ``Line`` belongs.
-This indicates that it is possible that ``Expr``'s value is changed in ``Method``, at ``Line1``.
-Note that ``Line1`` can be identical to ``Line``, since ``Expr`` can be identified as a candidate due to the null value assigned at ``Line1``.
-
-#### only_target_method(Method).
-
-*Parameters*
-* ``Method``: the id of a method which a candidate belongs.
-
-*Rule definition*
-```
-only_target_method(Method) :- 
-    trace(Trace, Callee, Method, _, Failure, target),    
-    trace(Callee, _, _, _, Failure, non_target),
-    trace(_, Trace, _, Line, Failure, target),
-    from_test(Line).
-```
-
-``only_target_method/1`` checks whether ``Method`` is the only target method appeared in stack straces.
-Note that other target methods from tests will be ignored by the third (``trace/6``) and fourth (``from_test/1``) sub-goals.
 
 #### arg_passing_method(Method).
 
@@ -326,301 +292,7 @@ arg_passing_method(Method) :-
 First, it checks ``Method``'s body only contains a return statement.
 Then if the return statement's expression is a method invocation which has arguments directly from parameters of ``Method``, this method is considered as an argument passing method.
 
-### Rules to Describe Common Behaviour
-
-#### originated_from(val(Expr, Val, Line), (Origin, Loc)).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-* ``Origin``: an origin expression of the value ``Val`` transferred to ``Expr`` at ``Line``.
-* ``Loc``: the code line where ``Origin`` exists.
-
-*Rule definition*
-```
-originated_from(val(Expr, Val, Line), (Origin, Loc)) :-    
-    (not_from_others(Expr, Val, Line), ! ; val_first_introduced(Expr, Val, Line)),
-    Origin = Expr, Loc = Line.
-originated_from(val(Expr, Val, Line), (Origin, Loc)) :-    
-    can_be_transferred(val(Expr, Val, Line), (Expr1, Line1)),
-    (not_from_others(Expr1, null, Line1), ! ; val_first_introduced(Expr1, Val, Line1)),
-    Origin = Expr1, Loc = Line1.
-```
-
-``originated_from/2`` traces back to an origin of the value ``val(Expr, Val, Line)``.
-More specifically, it find a pair ``(Origin, Loc)`` which can transfer ``Val`` to ``Expr`` at ``Line``, while there is no other expressions passing the value to ``Origin`` at ``Loc``.
-To identify such cases, it applies ``not_from_others/3`` and ``val_first_introduced/3``.
-
-#### can_be_transferred(val(Expr, Val, Line), (Expr1, Line1)).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-* ``Expr1``: another expression which transfers a value to ``Expr`` at ``Line``.
-* ``Line1``: the code line where ``Expr1`` exists.
-
-*Rule definition*
-```
-can_be_transferred(val(Expr, Val, Line), (Expr1, Line1)) :-
-    findall((Expr1, Line1), can_be_transferred_internal(val(Expr, Val, Line), (Expr1, Line1)), Pairs),
-    remove_duplicates(Pairs, UniquePairs),
-    member((Expr1, Line1), UniquePairs).
-can_be_transferred_internal(val(Expr, Val, Line), (Expr1, Line1)) :-
-	single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)) ;
-    multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), [(Expr, Line)]).
-```
-
-``can_be_transferred/2`` lists up all possible expressions and their locations ``(Expr1, Line1)`` which may transfer the value ``Val`` to ``Expr`` at ``Line``, by applying ``can_be_transferred_internal/2``.
-``can_be_transferred_internal/2`` is used to identify individual case which transfers the value to the expression, using ``single_step_transfer/2`` and ``multi_step_transfer/3``.
-
-#### single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-* ``Expr1``: another expression which transfers a value to ``Expr`` at ``Line``.
-* ``Line1``: the code line where ``Expr1`` exists.
-
-*Rule definition*
-```
-single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)) :-
-    copied_from_expr(val(Expr, Val, Line), (Expr1, Line1)).
-single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)) :-
-    is_var(Expr),
-    assigned_to_var(val(Expr, Val, Line), (Expr1, Line1)).
-single_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered) :-
-    single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)),
-    \+ memberchk((Expr1, Line1), Considered).
-```
-
-``single_step_transfer/2`` describes cases which ``val(Expr, Val, Line)`` is directly transferred from ``(Expr1, Line1)``.
-``single_step_transfer/3`` is used to prevent a cycle of value transfers.
-For instance, consider the following case.
-
-```
-public Object method1() {
-    ...
-    return var1.method2();
-}
-public Object method2() {
-    return method1();    
-}
-
-```
-In ``method1()``, ``var1.method2()`` is returned. The expression's value is the return value of ``method2()``, which is again ``method1()``'s return value, ``var1.method2()``. 
-During actuall execution, different method calls can be distinguished in the call stack, but in the code, the expressions are the same.
-Hence ``Considered`` contains expressions already appeared on the path of value transfer, and used to prevent a cycle.
-
-
-#### multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-* ``Expr1``: another expression which transfers a value to ``Expr`` at ``Line``.
-* ``Line1``: the code line where ``Expr1`` exists.
-
-*Rule definition*
-```
-multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered) :-
-    single_step_transfer(val(Expr, Val, Line), (Expr2, Line2), Considered),
-    single_step_transfer(val(Expr2, Val, Line2), (Expr1, Line1), [(Expr2, Line2)|Considered]).
-multi_step_transfer(val(Expr, Val, Line), (Expr1, Line1), Considered) :-
-    single_step_transfer(val(Expr, Val, Line), (Expr2, Line2), Considered),
-    multi_step_transfer(val(Expr2, Val, Line2), (Expr1, Line1), [(Expr2, Line2)|Considered]).
-```
-
-``multi_step_transfer/3`` is used to identify expressions which may transfer the value ``Val`` with multiple steps.
-It is either two ``single_step_transfer/2`` or ``single_step_transfer/2`` + ``multi_step_transfer/2``.
-Note that ``Considered`` is also used to prevent a cycle.
-
-#### copied_from_expr(val(Expr, Val, Line), (Expr1, Line1)).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-* ``Expr1``: another expression which transfers a value to ``Expr`` at ``Line``.
-* ``Line1``: the code line where ``Expr1`` exists.
-
-*Rule definition*
-```
-copied_from_expr(val(Expr, Val, Line), (Expr1, Line1)) :-
-    find_candidates((Expr1, Line1), copied_from((Expr, Line), (Expr1, Line1))),
-    Expr1 \== Expr,
-    check_val(Expr1, Val, Line1).
-find_candidates((Expr, Line), Pred) :-
-    findall((Expr, Line), Pred, Exprs),
-    remove_duplicates(Exprs, Unique),
-    member((Expr, Line), Unique).
-```
-
-``copied_from_expr/2`` indicates a case that the value ``Val`` of ``Expr`` at ``Line`` is directly copied from another expression ``Expr1`` at ``Line1``.
-To identify such expressions, it first finds all candidates which may pass the value to ``Expr`` using ``copied_from/2``, then checks each candidate has the value ``Val`` using ``check_val/3``.
-``find_candidates/2`` is used to list up ``(Expr, Line)`` pairs satisfying a given predicate ``Pred``.
-
-#### assigned_to_var(val(Name, Val, Line), (Expr1, Line1)).
-
-*Parameters*
-* ``Name``: a name of a variable.
-* ``Val``: the value of ``Name``.
-* ``Line``: the code line where ``Name`` exists.
-* ``Expr1``: an origin expression of the value ``Val`` transferred to ``Name`` at ``Line``.
-* ``Line1``: the code line where ``Origin`` exists.
-
-*Rule definition*
-```
-assigned_to_var(val(Name, Val, Line), (Expr1, Line1)) :-
-    check_val(Name, Val, Line),
-    assign(Name, Expr1, Line1),
-    check_val(Expr1, Val, Line1).
-```
-
-``assigned_to_var/2`` finds an expression ``Expr1`` at ``Line1`` which is assigned to a variable ``Name``.
-Note that ``Name`` is checked with ``is_var/1`` before ``assigned_to_var/2`` is applied, in ``single_step_transfer/2``.
-
-#### not_from_others(Expr, Val, Line).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-
-*Rule definition*
-```
-not_from_others(Expr, Val, Line) :-
-    check_val(Expr, Val, Line),
-    \+ ((single_step_transfer(val(Expr, Val, Line), (_, Line1)), \+ from_test(Line1))).
-```
-
-``not_from_others/3`` decides whether ``Expr``'s value ``Val`` at ``Line`` is not copied from elsewhere.
-First it checks ``Expr`` indeed has the value, then verifies whether it is transferred from other expression.
-Note that if the value comes from a test, it is considered not copied from others (``from_test/1``).
-
-#### val_first_introduced(Name, Val, Line).
-
-*Parameters*
-* ``Name``: a name of a variable.
-* ``Val``: the value of ``Name``.
-* ``Line``: the code line where ``Name`` exists.
-
-*Rule definition*
-```
-val_first_introduced(Name, Val, Line) :-
-    is_var(Name),
-    (\+ assigned_to_var(val(Name, Val, Line), (_, _))), 
-    \+single_step_transfer(val(Name, Val, Line), (_, _)), !.
-val_first_introduced(Expr, Val, Line) :-
-    check_val(Expr, Val, Line),
-    forall(
-        single_step_transfer(val(Expr, Val, Line), (Expr1, Line1)),
-        \+ has_val(Expr1, Val, Line1)
-    ), !.
-```
-
-``val_first_introduced/3`` checks whether ``Expr`` at ``Line`` has ``Val`` for the first time.
-The first rule checks whether a ``Name``'s value ``Val`` is not assigned from elsewhere, and it is also not directly transferred from other expressions.
-The second rule verifies that ``Expr`` has ``Val`` at ``Line``, and this value is not directly transferred from other expressions.
-Note that ``val/3`` might not be recorded, hence it is possible that even if there exist other expressions which directly pass their values to ``Expr``, ``Expr`` is the first one observed with null value.
-
-
-#### check_val(Expr, Val, Line).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-
-*Rule definition*
-```
-check_val(Expr, Val, Line) :- has_val(Expr, Val, Line), !.
-```
-
-``check_val/3`` checks whether ``Expr`` has ``Val`` at ``Line``.
-It can be used to simply verify ``Expr``'s value at a certain line.
-If you need to list up candidate expressions having a certain value ``Val``, you need to use ``has_val/3`` instead.
-
-#### has_val(Expr, Val, Line).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-
-*Rule definition*
-```
-has_val(Expr, Val, Line) :- has_val_at(Expr, Val, Line) ; has_val(Expr, Val, Line, []).
-has_val(Expr, Val, Line, Considered) :- 
-    memberchk((Expr, Line), Considered),
-    has_val_at(Expr, Val, Line).
-has_val(Expr, Val, Line, Considered) :-     
-    copied_from((Expr, Line), (Expr1, Line1)), 
-    \+ memberchk((Expr1, Line1), Considered),
-    has_val(Expr1, Val, Line1, [(Expr1, Line1)|Considered]).
-has_val(Name, Val, _, Considered) :-
-    is_var(Name),
-    copied_from((Name, _), (Expr, Line1)),
-    \+ memberchk((Expr, Line1), Considered),
-    has_val(Expr, Val, Line1, [(Expr, Line1)|Considered]).
-```
-
-``has_val/3`` indicates that ``Expr`` has ``Val`` at ``Line``.
-If ``Val`` and ``Line`` are given, it will list up all expressions ``Expr`` which may have ``Val`` at ``Line``.
-This includes cases that ``Expr``'s value is not directly observed and thus ``val/3`` doesn't exist.
-``has_val_at/3`` will check baseline cases, and other ``has_val/3`` predicates also consider cases that values are copied to ``Expr`` from others.
-
-#### has_val_at(Expr, Val, Line).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Val``: the value of ``Expr``.
-* ``Line``: the code line where ``Expr`` exists.
-
-*Rule definition*
-```
-has_val_at(Expr, Val, _) :- Expr == Val.
-has_val_at(Expr, Val, _) :- literal(Expr, Val).
-has_val_at(Expr, Val, Line) :- val(Expr, Val, Line).
-has_val_at(Expr, Val, Line) :- assign(Expr, Val, Line).
-has_val_at(Expr, Val, Line) :- val(Expr1, Val, Line), assign(Expr1, Expr, Line).
-has_val_at(Expr, Val, Line) :- copied_from((Expr, Line), (Val, _)).
-```
-
-``has_val_at/3`` describes cases which ``Expr`` can have ``Val`` at ``Line``.
-This includes that ``Expr`` itself is ``Val``, ``Expr`` is a literal with value ``Val``, ``Val`` or ``Expr1`` with ``Val`` is directly assigned to ``Expr``, and finally the value ``Val`` itself is copied to ``Expr``.
-
-#### copied_from((Expr, Line), (Expr1, Line)).
-
-*Parameters*
-* ``Expr``: an expression.
-* ``Line``: the code line where ``Expr`` exists.
-* ``Expr1``: another expression which can transfer its value to ``Expr``.
-* ``Line1``: the code line where ``Expr1`` exists.
-
-*Rule definition*
-```
-copied_from((Expr, Line), (Expr1, Line)) :- assign(Expr, Expr1, Line).
-copied_from((Expr, _), (Expr1, Line1)) :- param(Expr, N, M), method_invoc(MI, M, Line1), argument(Expr1, N, MI).
-copied_from((Expr, Line), (Expr1, Line1)) :- method_invoc(Expr, M, Line), return(Expr1, M, Line1).
-copied_from((Expr, _), (Expr1, Line1)) :- 
-    param(Expr, N, M), 
-    match_static_method(M, _, MI, Line1),
-    argument(Expr1, N, MI).
-copied_from((Expr, Line), (Expr1, Line1)) :- 
-    match_static_method(M, _, Expr, Line),
-    method_invoc(Expr, M, Line), 
-    return(Expr1, M, Line1).
-```
-
-``copied_from/2`` describes cases that the value of ``Expr`` at ``Line`` can be copied another expression ``Expr1`` at ``Line1``.
-The first three predicates indicate baseline cases that ``Expr1`` is assigned to ``Expr``, an actual parameter ``Expr1`` is passed to a formal parameter ``Expr`` by a method invocation ``MI``, and a method invocation ``Expr``'s value is copied from a returned expression ``Expr1`` of the callee ``M``.
-The other two predicates add two special conditions for the second and third predicates using ``match_static_method/4``.
-It is possible that the id of a method appeared in the source code is different from the actual method called during execution due to inheritance.
-Using ``match_static_method/4``, static and dynamic methods are matched, so the transfer of a value can be correctly identified.
+## Common Rules (``common-rules.pl``)
 
 ### Rules to Produce Additional Facts
 
@@ -829,7 +501,7 @@ is_non_target(Trace) :-
     trace(Trace, _, _, _, _, non_target).
 ```
 
-``is_not_target/1`` checks whether ``Trace`` is a non-target trace. (i.e., a method not from the code base.)
+``is_non_target/1`` checks whether ``Trace`` is a non-target trace. (i.e., a method not from the code base.)
 
 #### target_trace(Trace, Callee, Line, Failure).
 
@@ -893,3 +565,177 @@ remove_all(X, List, Result) :-
 ``remove_duplicates/2`` removes duplicate elements from a given list.
 If there exist duplicates, only the first element will remain in ``Unique``.
 The original order of elements in ``Total`` will be preserved based on the first appearances in ``Unique``.
+
+## Rules for Index-related Exceptions (``oob-rules.pl``)
+
+These rules handle ``IndexOutOfBoundsException`` (including ``ArrayIndexOutOfBoundsException`` and ``StringIndexOutOfBoundsException``) and ``NegativeArraySizeException``.
+They are used when ``fault.kind=oob`` is set in ``config.properties``.
+They use facts from source code and stack traces, so ``DynamicAnalyzer`` is not required. The bad index and the length are known only with its values.
+
+#### find_oob_cause(Expr, Line, Cause, Loc).
+
+The main query, with the same structure as ``find_npe_cause/4``.
+``Expr`` is a bad index (or array size) expression at ``Line``, and ``Cause`` at ``Loc`` is a candidate cause.
+
+#### oob(Expr, Line).
+
+Identifies a bad index expression at a candidate line (``candidate_line/1``), with ``index_at/5``.
+``Line`` is the line of code facts, which is matched with the trace line by ``code_line/2``:
+javac can report another line of an expression or a simple statement spanning multiple lines (e.g., a multi-line condition), so lines of such expressions (up to 15 lines) are also considered.
+
+* ``array_access``: ``Expr`` is the index of an array access at ``Line`` (the exception is thrown in the code base).
+* ``method_arg``: ``Expr`` is an index argument of a method called at ``Line`` and appeared in stack traces (e.g., ``charAt()``, ``substring()``, ``List.get()``, ``System.arraycopy()``). ``index_param/4`` (method name, number of arguments, index argument, container) describes which arguments are indices, including static methods such as ``Character.codePointAt(seq, index)`` and constructors such as ``new String(chars, offset, count)``.
+* ``array_creation``: ``Expr`` is a dimension of an array creation, for ``NegativeArraySizeException``.
+* ``cursor_access``: ``Expr`` is a relative buffer operation called at ``Line`` (e.g., ``ByteBuf.readInt()``, ``skipBytes(n)``, ``ByteBuffer.get()``), whose current position is the implicit index; the receiver is the container. ``cursor_access/2`` is the knowledge about such methods (``read*``, ``skip*``, and ``get*`` without arguments).
+* Explicit throw (``explicit_index_throw/2``): if the top frame is a ``throw`` statement of the code base creating the exception of the failure (e.g., ``if (!valid) throw new IndexOutOfBoundsException(...)``), ``Expr`` is the created exception. There is no index expression, and the causes are found from the conditions deciding the throw.
+
+A candidate is excluded if its value can be computed statically (``static_int/2``) but differs from all bad indices observed by ``DynamicAnalyzer`` (``inconsistent_index/1``).
+
+#### oob_cause_of(oob(Expr, Line), Cause, Loc).
+
+* Direct: the bad index itself.
+* Origin/Transfer: expressions providing the value of the bad index (``value_source/2``). ``value_step/2`` follows assignments in the same method (only those preceding the line, or in the same loop, by ``reaching_line/2``, and not overwritten before the line, by ``reaching_def/3``), arguments from callers appeared in stack traces, return values, and arithmetic operations.
+* Bound check: conditions in the same method comparing the bad index variable (``bound_check/4``), e.g., a loop condition ``i <= a.length``.
+* Container: the accessed container (it can be too short or empty) and expressions providing it.
+* Caller: if the bad index (or its source) is a field, the invocation of the failing method in the caller's frame (``caller_invocation/3``). The object state may not be valid for the call, e.g., ``consume()`` without checking ``isEmpty()``.
+* Guard: the condition of the innermost ``if`` statement whose then branch contains the access, or the line giving a constant index (``guard_of/3``).
+* Bound source: expressions providing the value compared with the bad index, or with a value the bad index comes from (``index_bound/4``), e.g., ``cols`` in ``k < cols * rows``. The comparison is in the method where the value is used, which can be another method on the path of the value, e.g., ``len = buf.length - n`` in ``for (i = s; i < len; i++) ... return i;``, where the returned ``i`` becomes the bad index.
+* Fall-through: if the access is in a ``switch`` case reached from the previous case without ``break``/``return``/``throw``, the end of the previous case (``falls_into/4``).
+* Parameter validation: if the index or the container comes from a parameter, the last of the leading ``if`` statements validating parameters with ``return``/``throw`` (``last_validation/4``). A missing check is often added there.
+* Range validation (dependence facts): the end of an early-exit ``if`` statement (its then branch returns or throws) that the access passed (``ctrl_ancestor/3`` on the ``false`` branch, before the access), whose condition compares a variable the bad index or the container depends on (``slice_var/3``, the backward slice over ``def_use/3``) with something other than ``null`` (``range_check_on/2``). The validation exists but misses a case, e.g., ``if (count > max) return ...;`` without ``count < 1``.
+
+The following rules backtrack from the failure point to causes outside the failing line. They follow dependences (value, control and field state) and give each cause its distance from the failure point (``cause_distance/2``).
+
+* Controlling condition (dependence facts): a condition the access is control dependent on (``controlling_cond/3``), except conditions only checking ``null`` (``null_check/1``).
+* Source bound check: a relational condition in another method comparing a value source of the bad index or the container (``source_bound_check/5``), e.g., a loop bound in the method computing the index. ``value_step/2`` also follows shift and bitwise operations, and a value returned by a library method (no declaration in the code base) is followed to its receiver when the receiver is a field or a local variable (e.g., ``indexMap.get(key)``, ``i.intValue()``).
+* Field state: if the container or a value source of the index is a field (``state_fields/3``), the writes to the field by methods called earlier in a trace frame (before its line, or in the same loop; ``earlier_call/2``), including methods they call up to 4 calls deep (``reached_methods/2``). A write is an assignment to the field or a call changing a container field (``container_mutator/1``, e.g., ``keys.remove(i)``). The conditions deciding such a write, or a call reaching such a write, are also causes (``update_guard/5``): a guarded update can leave the field stale, e.g., ``if (index < keys.size() - 1) rebuildIndex();``.
+* Explicit throw: the value sources of the variables in a condition deciding the throw (``throw_cond_source/5``).
+* Cursor movement: for a cursor access, the earlier cursor accesses on the same buffer reaching the access (``cursor_move/5``), in the same method and in callers on stack traces passing the buffer as an argument (``cursor_scope/4``, up to 3 callers).
+* Caller guard: the conditions deciding the call to the next frame in callers on stack traces (``caller_guard/4``, up to 3 frames, tests excluded). The failing method may be called when it should not be.
+
+The location of a cause is the first line of the innermost statement containing it (``statement_loc/3``), since a statement can span multiple lines.
+For an ``if`` statement given at its end, its first line (the condition) is also given (``cause_loc/3``).
+
+#### rank_oob_causes(Total, Ranked).
+
+Candidates are filtered by ``from_test/1`` and ``arg_passing_method/1`` as in NPE rules (and non-integer literals).
+Then candidates are ordered by four criteria, in this order. The criteria come from one question,
+where the propagation of the bad value can be blocked, and not from the bugs used for evaluation.
+
+1. Evidence tier (``evidence_tier/2``): what supports that the location is wrong.
+   1. Failure evidence: the operation at the cause produces the violation (most of these patterns need the values observed by ``DynamicAnalyzer``)
+      (index equals length: ``off_by_one_bound``, ``inclusive_length_bound``, ``length_as_index``, ``plus_one_index``;
+      negative index: ``negative_arithmetic``;
+      length 0: ``literal_index_on_empty``, ``guarded_literal_on_empty``).
+   2. Code evidence: the code relates the index to the bound of something else, or the check is stale
+      (``mismatched_length_bound``, ``mismatched_source_bound``, ``creation_size_mismatch``,
+      ``stale_length_check``, ``constant_index_on_created``).
+   3. Incomplete block: an existing check on the path lets the bad value pass
+      (``unchecked_bound``, ``incomplete_range_validation``, ``insufficient_guard``, ``case_fall_through``),
+      or the bad value (or state) enters the failing method from a caller which does not check it, so the caller is
+      responsible for the violated precondition (``caller_argument``, ``field_state_caller``).
+   4. No evidence other than being on the propagation path.
+
+   ``off_by_one_bound`` and ``inclusive_length_bound`` hold only if the condition allows the index to reach
+   the length of the accessed container: ``index <= length`` or ``length >= index``, where the index side is the bad index
+   or a variable providing its value (``index_var/3``), and the other side is the length of the container accessed at the
+   failure point (``accessed_length/4``, ``same_container/4``). The length can be copied through variables, arguments and
+   return values in any number of steps (``traced_length/4``, ``copy_step/2``), but not through arithmetic: ``length - 1`` is not a length.
+
+   Patterns in the same tier have no order among them.
+2. Blocking capability (``blocking_class/2``): 1 if a change at the cause alone can change or stop the bad value,
+   that is, the access itself, an expression computing a value (arithmetic, a call result, a literal, a length,
+   an array creation, a call to the next frame), a field write or a cursor movement, and a condition testing a name
+   in the slice of the bad value (``slice_names/3``: the index, the container, names in their value sources,
+   variables and fields they depend on, and the receivers of calls along stack traces).
+   2 for a plain copy (a variable read, a parenthesized or cast expression), a field write overwritten before the
+   failure by a later call assigning the same field (``overwritten_write/4``, using the execution order of calls in
+   trace frames, ``call_order/2``), and a condition testing nothing in the slice.
+3. Distance from the failure point (``cause_distance/2``).
+4. The standard order of terms (``sort/2``) for candidates with the same evidence, blocking capability and distance. It only makes the order the same in every run.
+
+The distance is 0 for the bad index and the container, the number of value steps for value sources (``source_steps/2``), 1 for conditions controlling the access or comparing the index, the number of value steps plus 1 for source bound checks and the sources of throw conditions, the call depth plus 2 for field state writes and their guards, the caller depth plus 2 for cursor movements, the frame depth plus 1 for caller guards, and 3 for the other causes.
+
+``slice_names/3``, ``value_source/2``, ``bound_check/4``, ``index_var/3``, ``name_in/2``, ``slice_var/3``, ``ctrl_ancestor/3``, ``source_steps/2`` and the field state rules (``field_state_writes/3``, ``state_fields/3``, ``earlier_callees/1``, ``callee_writes/2``, ``reached_methods/2``, ``method_calls/2``, ``method_writes/2``) are tabled, and the tables are cleared for each query.
+Rules using dependence facts need the statements of untaken branches, so they work with ``covered.only=false`` (as for D4J bugs without test execution); with ``covered.only=true``, uncovered statements have no ids.
+
+### Ranking of Type Errors (``rank_cast_causes/2``, ``cast-rules.pl``)
+
+The four criteria above are used, with the following differences.
+
+* The object which is cast or stored is a part of the failing operation (``failure_op/3``), as the cast itself, with blocking capability 1. The exception says that this object does not have the type.
+* The object comes before the operation (``wrong_object/3``), as the null expression comes before its dereference: the distance is 0 for the object, and 1 for the cast, the store or the call and its other parts. ``unguarded_cast`` is evidence for the object.
+    * ``(T) x``: ``x``. A cast without cast syntax (e.g., a generic return value): the call which returned the object.
+    * Array store ``a[i] = v``: ``v``. ``System.arraycopy``: the source array. Other calls (e.g., ``Integer.class.cast(value)``): the arguments.
+* Creating an object with its own type is no evidence, since the creation can be right for the other uses of the object. The creations stay candidates, ordered by the distance.
+* An object never changes its type. ``null`` (a cast of ``null`` does not fail) and literals which cannot give an object of the observed type are excluded (``impossible_object/1``), except for array stores.
+
+Evidence tiers:
+1. The creation of the array which rejects a store (``array_creator``).
+2. The cast has no type check on its path (``unguarded_cast``), a check on its path tests another type (``mismatched_type_check``), or a condition decides whether an object of the observed type which reaches the cast is created (``producer_selection``).
+3. A condition selects a creation of the observed type which is not connected by value transfer (``origin_selection``).
+4. No evidence other than being on the propagation path.
+
+### Ranking of Explicitly Thrown Exceptions (``rank_precond_causes/2``, ``precond-rules.pl``)
+
+Candidates are ordered by the distance from the check (``cause_distance/2``), and by the standard order of terms for ties. There are no evidence tiers and no blocking capability.
+An argument made in the call of the failing method comes before all others (``made_in_call/1``).
+
+The distance is 0 for the throw statement, the check deciding it, and a checked call with its arguments; the number of value steps for value sources; 1 for the conditions controlling the check; 2 for the conditions deciding the throw indirectly;
+as above for source bound checks, field state writes and caller guards; and 3 for the other causes, which include the variables read in the check.
+
+``made_in_call(Cause)``: a rejected parameter of the failing method gets a literal or a computed value (an expression other than a name) in the call. By design by contract, the check only rejects a wrong argument, and the caller which made the argument is responsible for it.
+* ``createCopy(0, size() - 1)``: ``0`` and ``size() - 1`` come before the check ``end < start`` in ``createCopy``.
+* ``parse(buffer)``: the caller only passes ``buffer`` on, so that it is ordered by the distance. A name in parentheses or in a cast is also passed on.
+* A method which only calls another method with its own parameters (``arg_passing_method/1``, e.g., ``return find(name, true)``) stays excluded, also with a literal among the arguments.
+
+### Conditions on the Path to the Failure (``common-rules.pl``)
+
+The conditions which let the execution reach the failure are added after all ranked candidates, for every kind of failure. They never change the order of the ranked candidates, and a condition which is a candidate already is not added again.
+
+* ``path_cond(Depth, Near, Cond, Loc)``: the condition of an ``if``, a loop or a ``switch`` around the line of a stack frame, or of an earlier exit from the method or the loop. They are found with ``control_dep/3`` transitively, and ordered by the frame (from the failing method to its callers), then from the nearest one to the line.
+* ``path_depth(Max)``: the frames which are used. The conditions of the failing method are always used. The conditions of a caller are used only while a value followed by the rules (``tracked_value/1`` of each kind) is a parameter of the method which it called, since a caller which did not pass the wrong value has no influence on it.
+* ``failing_line(Line)``: the line where the failing method starts. For explicitly thrown exceptions, it is the frame of the failure point; for other failures, the first frame of the code under test.
+* ``return_path_cond(Shown, I, Near, Cond, Loc)``: for the ``I``-th ranked candidate which is a return statement outside the test, i.e., a value followed into a method which returned already, the conditions which decided that the return was reached. They come after the conditions of the stack trace.
+* ``added_path_cond(Shown, Cause, Loc)``: the conditions of both kinds which are not among the candidates shown already.
+
+### Rules Using Observed Values
+
+These rules have an effect only when the facts of ``DynamicAnalyzer`` are used.
+
+* ``runtime_target(MI, Method, Target)`` (``common-rules.pl``): the method ``Target`` which the call ``MI`` of ``Method`` runs, if the runtime class of its receiver was observed, e.g., for a call through an interface. It has the same name and parameter types in that class. The rules follow the values returned by ``Target``, for NPEs (``transfer_step/2``) and the other kinds (``dispatch_target/3``).
+* ``observed_index(Index)``, ``observed_length(Length)`` (``oob-rules.pl``): an index out of the range of its container, and the length of the container.
+* ``valid_index(Expr, TraceLine, Line)`` (``oob-rules.pl``): an index in the range of its container did not cause the failure.
+* ``observed_type(Type)`` (``cast-rules.pl``): the runtime type of the object which is cast or stored. It gives the creations of such an object (``type_origin/2``) and the conditions selecting them (``producer_cond/5``), and excludes literals which cannot give it (``impossible_object/1``).
+* ``undecisive_operand(Cond, Loc, Operand)`` (``precond-rules.pl``, ``deciding_part/3``): an operand of ``&&`` or ``||`` whose observed value differs from the value of the condition did not decide the check, so that its variables are not followed.
+
+## Rules Shared by Index, Precondition and Type Exceptions (``backtrack-rules.pl``)
+
+The value transfer, the slice, the caller and field state rules, and the ranking criteria described above are in ``backtrack-rules.pl``, since the principle is the same for the three kinds: a bad value (or state) was made somewhere, and was not blocked before the failure point.
+Each kind defines the following hooks for a failure point ``(Expr, Line)``.
+
+* ``slice_start(Expr, Line, (X, L))``: a value ``X`` at ``L`` which the failure depends on, where backtracking starts.
+* ``failure_op(Expr, Line, Cause)``: the operation at the failure point itself (distance 0).
+* ``point_use(Expr, Line, Part, Node)``: a variable used by the failing operation (or its check) at a CFG node, for the slice over ``def_use/3``.
+* ``wrong_object(Expr, Line, Object)``: the object which the failing operation rejects, ranked before the operation (optional, type exceptions).
+* ``tracked_value(X)``, ``failing_line(Line)``: the values followed by the rules, and the line of the failing method, for the conditions on the path to the failure.
+* ``kind_blocking_class/2``, ``cause_distance_candidate/5``, ``kind_value_step/2``: blocking capability, distances and value steps of the kind (optional).
+* ``evidence_patterns(Tiers)``: the names of the patterns in each evidence tier. The patterns are called by name.
+
+## Rules for Precondition Exceptions (``precond-rules.pl``)
+
+These rules handle exceptions thrown by a check which rejects an argument or the state of an object, e.g., ``IllegalArgumentException``, ``IllegalStateException``, ``UnsupportedOperationException``, ``NumberFormatException`` and ``NoSuchElementException`` (``fault.kind=precond``).
+
+* Main query: ``find_precond_cause(Expr, Line, Cause, Loc)``.
+* Failure point (``failure_point/3``): a throw statement in the code base (``throw``), a call to a library method or an exception helper which made the check (``call``), or the statement at the top frame when the exception is not created there (``stmt``).
+* Causes: the failure point, the conditions deciding the throw (``point_cond/4``), the arguments of a checked call, conditions deciding the throw indirectly (``branch_cond/4``), an earlier validation which misses a case, the origins of the rejected values, conditions on them in other methods, writes to a rejected state, conditions deciding the call in callers, and where the object with the rejected state comes from.
+* Ranking: by the distance from the check, see ``rank_precond_causes/2`` above.
+
+## Rules for Type Exceptions (``cast-rules.pl``)
+
+These rules handle ``ClassCastException`` and ``ArrayStoreException`` (``fault.kind=cast``).
+
+* Main query: ``find_cast_cause(Expr, Line, Cause, Loc)``.
+* Failure point (``failure_point/3``): a cast expression (``cast``), an array store (``store``), a call to a library method which made the cast or the store (``call``), or a call whose result is cast implicitly (``implicit``).
+* Causes: the failure point, conditions deciding it, the origins of the object (also through fields and containers), creations of an object of the observed type which are not connected by value transfer, and conditions deciding whether such an object is created.
+* Ranking: see ``rank_cast_causes/2`` above.

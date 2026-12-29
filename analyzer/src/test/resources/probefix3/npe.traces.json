@@ -1,0 +1,16 @@
+{
+    "npe.traces": [
+        {
+            "test.method": "testRun",
+            "traces": [
+                {
+                    "is_target": true,
+                    "method": "run",
+                    "line": 186,
+                    "class": "sample.probefix3.Behavior"
+                }
+            ],
+            "test.class": "sample.probefix3.BehaviorTest"
+        }
+    ]
+}

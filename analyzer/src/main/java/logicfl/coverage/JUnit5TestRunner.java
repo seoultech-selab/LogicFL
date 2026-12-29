@@ -28,7 +28,7 @@ public class JUnit5TestRunner extends TestRunner {
         LauncherDiscoveryRequest request = builder.build();
 
         SummaryGeneratingListener listener = new SummaryGeneratingListener();
-        NPECollectionListener npeListener = new NPECollectionListener(config.targetPackagePrefix);
+        NPECollectionListener npeListener = new NPECollectionListener(config.targetPackagePrefix, config.faultKind);
 
         try (LauncherSession session = LauncherFactory.openSession()) {
             Launcher launcher = session.getLauncher();
