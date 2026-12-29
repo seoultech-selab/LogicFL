@@ -66,3 +66,9 @@ To execute LogicFL, the followings are necessary.
     - ``FaultLocalizer`` requires both of them installed properly.
     - We recommend to install SWI-Prolog with PPA on Linux machine (check [here](https://www.swi-prolog.org/build/PPA.html)).
         - If it is properly installed, you can find ``libjpl.so`` file under ``/usr/lib/swi-prolog/lib/x86_64-linux``.
+
+### License
+
+LogicFL is released under the [MIT License](LICENSE). It also applies to the version tagged ``ist-submission``, which was used in the paper "Logical Fault Localization for Runtime Exceptions".
+
+The libraries used by LogicFL have their own licenses. ``analyzer/src/test/resources/jacocoagent.jar`` is the JaCoCo agent ([EPL-2.0](https://www.eclipse.org/legal/epl-2.0/)).
